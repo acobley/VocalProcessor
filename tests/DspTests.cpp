@@ -1,0 +1,638 @@
+//------------------------------------------------------------------------
+// VocalProcessor - DSP, parameter and preset tests
+//
+// SDK-free: compiled straight against the DSP sources.
+//
+//     tests/run-tests.sh
+//
+// What is held here, and why:
+//   * the parameter table's mappings at both ends and the middle;
+//   * the default patch is a BIT-IDENTICAL pass-through, and every block
+//     returns to bit-identical once put back to neutral;
+//   * a negative control - half gain must FAIL the identity check, or the
+//     check proves nothing;
+//   * every block, switched on alone, actually changes the sound;
+//   * smoothers never step more than ~1 % per sample;
+//   * zero frames, null buffers and NaN input do not crash or poison;
+//   * Levinson-Durbin and the vocoder's pitch tracking;
+//   * every factory preset is in range and its output level is measured
+//     and printed - a level that clips masks every other fault.
+//------------------------------------------------------------------------
+
+#include "DenormalGuard.h"
+#include "SpeechVocoder.h"
+#include "VocalProcessorDsp.h"
+#include "VocalProcessorParams.h"
+#include "VocalProcessorPresets.h"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <set>
+#include <string>
+#include <vector>
+
+using namespace VocalProcessor;
+
+static int gFailures = 0;
+static int gChecks = 0;
+
+#define CHECK(cond, ...)                                                   \
+	do {                                                                   \
+		++gChecks;                                                         \
+		if (! (cond)) {                                                    \
+			++gFailures;                                                   \
+			std::printf ("FAIL %s:%d: %s  ", __FILE__, __LINE__, #cond);   \
+			std::printf (__VA_ARGS__);                                     \
+			std::printf ("\n");                                            \
+		}                                                                  \
+	} while (0)
+
+static bool near (double a, double b, double tol) { return std::fabs (a - b) <= tol; }
+
+//------------------------------------------------------------------------
+// Signals
+//------------------------------------------------------------------------
+struct Stereo
+{
+	std::vector<float> l, r;
+	int frames () const { return static_cast<int> (l.size ()); }
+};
+
+static Stereo noiseSignal (double fs, double seconds, double peak = 0.25)
+{
+	Stereo s;
+	const int n = static_cast<int> (fs * seconds);
+	s.l.resize (static_cast<std::size_t> (n));
+	s.r.resize (static_cast<std::size_t> (n));
+	Random rng (77);
+	for (int i = 0; i < n; ++i)
+	{
+		s.l[static_cast<std::size_t> (i)] = static_cast<float> (peak * rng.bipolar ());
+		s.r[static_cast<std::size_t> (i)] = static_cast<float> (peak * rng.bipolar ());
+	}
+	return s;
+}
+
+/** A synthetic talker: a 120 Hz glottal pulse train with vibrato, three
+    formants that change vowel each syllable, an 's' every third syllable,
+    then a second of silence so the talk gate closes. Peak -12 dBFS. */
+static Stereo voiceSignal (double fs, double voiceSeconds = 2.4, double silence = 1.0)
+{
+	const int nv = static_cast<int> (fs * voiceSeconds);
+	const int n = nv + static_cast<int> (fs * silence);
+	std::vector<double> v (static_cast<std::size_t> (n), 0.0);
+
+	const double formants[3][3] = { { 730, 1090, 2440 }, { 270, 2290, 3010 }, { 300, 870, 2240 } };
+	Biquad f[3], hiss;
+	hiss.setHighPass (fs, 4000.0, 0.7);
+	OnePoleLowPass glottal;
+	glottal.setCutoff (fs, 800.0);
+	Random rng (5);
+
+	const int syl = static_cast<int> (0.3 * fs), on = static_cast<int> (0.22 * fs), ramp = static_cast<int> (0.02 * fs);
+	double phase = 0.0;
+	int vowel = -1;
+	for (int i = 0; i < nv; ++i)
+	{
+		const int s = i / syl, k = i % syl;
+		if (s % 3 != vowel)
+		{
+			vowel = s % 3;
+			for (int j = 0; j < 3; ++j)
+				f[j].setBandPass (fs, formants[vowel][j], 8.0);
+		}
+		double env = 0.0;
+		if (k < on)
+			env = (k < ramp) ? double (k) / ramp : (k > on - ramp ? double (on - k) / ramp : 1.0);
+
+		const double f0 = 120.0 * (1.0 + 0.05 * std::sin (kTwoPi * 0.5 * i / fs));
+		phase += f0 / fs;
+		double pulse = 0.0;
+		if (phase >= 1.0)
+		{
+			phase -= 1.0;
+			pulse = 1.0;
+		}
+		const double g = glottal.process (pulse * 20.0);
+		double y = (f[0].process (g) * 1.0 + f[1].process (g) * 0.5 + f[2].process (g) * 0.25) * env;
+		if (s % 3 == 2 && k < static_cast<int> (0.06 * fs))
+			y += 0.3 * hiss.process (rng.bipolar ());
+		v[static_cast<std::size_t> (i)] = y;
+	}
+	double peak = 0.0;
+	for (double x : v)
+		peak = std::max (peak, std::fabs (x));
+	const double scale = dbToGain (-12.0) / peak;
+	Stereo out;
+	out.l.resize (static_cast<std::size_t> (n));
+	out.r.resize (static_cast<std::size_t> (n));
+	for (int i = 0; i < n; ++i)
+		out.l[static_cast<std::size_t> (i)] = out.r[static_cast<std::size_t> (i)] =
+			static_cast<float> (v[static_cast<std::size_t> (i)] * scale);
+	return out;
+}
+
+/** Run the DSP over a whole signal in blocks of an awkward size. */
+static Stereo run (Dsp& dsp, const Stereo& in, int block = 333)
+{
+	Stereo out;
+	out.l.assign (in.l.size (), 0.0f);
+	out.r.assign (in.r.size (), 0.0f);
+	for (int pos = 0; pos < in.frames (); pos += block)
+	{
+		const int n = std::min (block, in.frames () - pos);
+		const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+		float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+		dsp.process (ip, 2, op, 2, n);
+	}
+	return out;
+}
+
+static bool identical (const Stereo& a, const Stereo& b, int from = 0)
+{
+	if (a.frames () != b.frames ())
+		return false;
+	const std::size_t off = static_cast<std::size_t> (from);
+	const std::size_t bytes = sizeof (float) * (a.l.size () - off);
+	return std::memcmp (a.l.data () + off, b.l.data () + off, bytes) == 0
+	    && std::memcmp (a.r.data () + off, b.r.data () + off, bytes) == 0;
+}
+
+static double peakDb (const Stereo& s, int from = 0, int to = -1)
+{
+	if (to < 0)
+		to = s.frames ();
+	double p = 0.0;
+	for (int i = from; i < to; ++i)
+		p = std::max (p, std::max (std::fabs (double (s.l[static_cast<std::size_t> (i)])),
+		                           std::fabs (double (s.r[static_cast<std::size_t> (i)]))));
+	return 20.0 * std::log10 (p + 1e-20);
+}
+
+static double rmsDb (const Stereo& s, int from = 0, int to = -1)
+{
+	if (to < 0)
+		to = s.frames ();
+	double e = 0.0;
+	for (int i = from; i < to; ++i)
+	{
+		const double l = s.l[static_cast<std::size_t> (i)], r = s.r[static_cast<std::size_t> (i)];
+		e += l * l + r * r;
+	}
+	return 10.0 * std::log10 (e / (2.0 * std::max (1, to - from)) + 1e-30);
+}
+
+static bool allFinite (const Stereo& s)
+{
+	for (std::size_t i = 0; i < s.l.size (); ++i)
+		if (! std::isfinite (s.l[i]) || ! std::isfinite (s.r[i]))
+			return false;
+	return true;
+}
+
+static void setPlain (Dsp& dsp, ParamID id, double plain)
+{
+	dsp.setNormalized (id, kParams[id].toNormalized (plain));
+}
+
+static void setDefaults (Dsp& dsp)
+{
+	for (ParamID id = 0; id < kNumParams; ++id)
+		dsp.setNormalized (id, kParams[id].defaultNormalized ());
+}
+
+static void loadPreset (Dsp& dsp, int index)
+{
+	double v[kNumParams];
+	factoryPresetValues (index, v);
+	for (ParamID id = 0; id < kNumParams; ++id)
+		dsp.setNormalized (id, v[id]);
+}
+
+//------------------------------------------------------------------------
+static void testParamTable ()
+{
+	std::printf ("-- parameter table\n");
+	std::set<std::string> titles;
+	for (ParamID id = 0; id < kNumParams; ++id)
+	{
+		const ParamDef& d = kParams[id];
+		CHECK (d.id == id, "row %u has id %u", id, d.id);
+		CHECK (d.title != nullptr && d.title[0] != '\0', "id %u has no title", id);
+		CHECK (d.units != nullptr, "id %u has null units", id);
+		CHECK (titles.insert (d.title).second, "duplicate title %s", d.title);
+		CHECK (d.plainDefault >= d.plainMin && d.plainDefault <= d.plainMax, "%s default out of range", d.title);
+		CHECK (d.toPlain (0.0) == d.plainMin, "%s toPlain(0)", d.title);
+		CHECK (d.toPlain (1.0) == d.plainMax, "%s toPlain(1)", d.title);
+		CHECK (near (d.toPlain (d.defaultNormalized ()), d.plainDefault, 1e-9 * (1 + std::fabs (d.plainDefault))),
+		       "%s default does not round-trip", d.title);
+		CHECK (d.toInternal (0.0) == d.internalMin && d.toInternal (1.0) == d.internalMax, "%s internal ends", d.title);
+		if (d.names != nullptr)
+			for (int i = 0; i <= d.stepCount; ++i)
+				CHECK (d.names[i] != nullptr, "%s name %d", d.title, i);
+	}
+	CHECK (kNumParams == 73, "kNumParams %d", int (kNumParams));
+	CHECK (kBypass == 1000 && paramDef (kBypass).id == kBypass, "bypass");
+	CHECK (paramDef (999).title[0] == '\0', "an unknown id must map to the empty def");
+
+	// The middle of a log taper is the geometric mean.
+	CHECK (near (kParams[kLowCut].toPlain (0.5), 200.0, 1e-9), "low cut middle %f", kParams[kLowCut].toPlain (0.5));
+	CHECK (near (kParams[kHighCut].toPlain (0.5), std::sqrt (500.0 * 20000.0), 1e-6), "high cut middle");
+	CHECK (near (kParams[kInputGain].toPlain (0.5), 0.0, 1e-12), "input gain middle");
+	CHECK (near (kParams[kModDepth].toInternal (0.5), 0.5, 1e-12), "%% becomes a fraction");
+	CHECK (kParams[kBias].toInternal (0.0) == -1.0, "bias bottom");
+	CHECK (near (kParams[kWobbleDepth].toInternal (1.0), 0.02, 1e-15), "wobble top is 2 %%");
+	CHECK (kParams[kBits].toPlain (0.5) == 13.0, "bits middle %f", kParams[kBits].toPlain (0.5));
+	CHECK (kParams[kLowCutSlope].toPlain (1.0 / 3.0) == 1.0, "slope step");
+	CHECK (kParams[kVocoderOrder].toPlain (kParams[kVocoderOrder].toNormalized (10.0)) == 10.0, "order 10");
+
+	char buf[64];
+	formatValue (kParams[kLowCut], 0.0, buf, sizeof buf);
+	CHECK (std::strcmp (buf, "Off") == 0, "low cut at 0 reads '%s'", buf);
+	formatValue (kParams[kBits], 1.0, buf, sizeof buf);
+	CHECK (std::strcmp (buf, "Off") == 0, "bits at top reads '%s'", buf);
+	formatValue (kParams[kHighCutSlope], 1.0, buf, sizeof buf);
+	CHECK (std::strcmp (buf, "48 dB/oct") == 0, "slope reads '%s'", buf);
+	formatValue (kParams[kLowCut], kParams[kLowCut].toNormalized (300.0), buf, sizeof buf);
+	CHECK (std::strcmp (buf, "300") == 0, "300 Hz reads '%s'", buf);
+	double n = -1.0;
+	CHECK (parseValue (kParams[kHighCut], "3.4k", n) && near (kParams[kHighCut].toPlain (n), 3400.0, 1e-6), "parse 3.4k");
+	CHECK (parseValue (kParams[kCurve], "Fold", n) && kParams[kCurve].toPlain (n) == kCurveFold, "parse Fold");
+}
+
+//------------------------------------------------------------------------
+static void testPassThrough ()
+{
+	std::printf ("-- pass-through\n");
+	for (double fs : { 44100.0, 48000.0, 96000.0 })
+	{
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		const Stereo in = noiseSignal (fs, 1.5);
+		const Stereo out = run (dsp, in);
+		CHECK (identical (in, out), "default patch at %.0f Hz is not bit-identical", fs);
+	}
+
+	// The voice too, which crosses the talk gate both ways.
+	{
+		Dsp dsp;
+		dsp.setSampleRate (44100.0);
+		const Stereo in = voiceSignal (44100.0);
+		const Stereo out = run (dsp, in, 64);
+		CHECK (identical (in, out), "default patch is not bit-identical on the voice");
+		std::printf ("   default patch output: peak %.2f dBFS for a %.2f dBFS input (unity)\n",
+		             peakDb (out), peakDb (in));
+	}
+
+	// NEGATIVE CONTROL: the same comparison must fail at half gain.
+	{
+		Dsp dsp;
+		dsp.setSampleRate (44100.0);
+		setPlain (dsp, kInputGain, -6.0206);
+		dsp.snapToTargets ();
+		const Stereo in = noiseSignal (44100.0, 0.5);
+		const Stereo out = run (dsp, in);
+		CHECK (! identical (in, out), "half gain passed the identity check - the check is broken");
+		CHECK (near (peakDb (out) - peakDb (in), -6.0206, 0.01), "half gain is %.3f dB", peakDb (out) - peakDb (in));
+	}
+}
+
+//------------------------------------------------------------------------
+// Each block alone: on, it must change the sound and stay finite; put
+// back to neutral, the chain must be bit-identical again.
+//------------------------------------------------------------------------
+struct BlockCase
+{
+	const char* name;
+	std::vector<PresetValue> on;
+};
+
+static void testBlocks ()
+{
+	std::printf ("-- each block alone\n");
+	const std::vector<BlockCase> cases = {
+		{ "Input",        { { kInputGain, 6 } } },
+		{ "Low cut",      { { kLowCut, 400 }, { kLowCutSlope, kSlope48 }, { kCornerResonance, 50 } } },
+		{ "High cut",     { { kHighCut, 2000 }, { kHighCutSlope, kSlope6 } } },
+		{ "Honk",         { { kHonkGain, 9 }, { kHonkFreq, 1500 } } },
+		{ "Leveller",     { { kThreshold, -30 }, { kRatio, 8 } } },
+		{ "Drive soft",   { { kDrive, 18 } } },
+		{ "Drive tube",   { { kDrive, 18 }, { kCurve, kCurveTube }, { kDriveSag, 80 }, { kDriveTilt, -60 } } },
+		{ "Drive fold",   { { kDrive, 30 }, { kCurve, kCurveFold } } },
+		{ "Drive rect",   { { kDrive, 6 }, { kCurve, kCurveRectify }, { kBias, -50 } } },
+		{ "Ring mod",     { { kModDepth, 100 }, { kAmRing, 100 }, { kCarrierFreq, 200 } } },
+		{ "Freq shift",   { { kFreqShift, 120 } } },
+		{ "Codec",        { { kCodecRate, 6000 }, { kBits, 6 }, { kCompanding, 100 } } },
+		{ "Codec no AA",  { { kCodecRate, 4000 }, { kAntiAlias, 0 } } },
+		{ "LPC vocoder",  { { kVocoderAmount, 100 } } },
+		{ "Robot",        { { kVocoderAmount, 100 }, { kVocoderMode, kVocoderRobot } } },
+		{ "Fade",         { { kFadeDepth, 80 }, { kFadeRate, 2 }, { kFadeSelectivity, 100 } } },
+		{ "Dropouts",     { { kDropouts, 5 }, { kDropoutLength, 100 }, { kDropoutFill, kFillHold } } },
+		{ "Wobble",       { { kWobbleDepth, 2 }, { kWobbleRate, 4 } } },
+		{ "Hiss",         { { kHissLevel, -30 }, { kHissColour, 60 } } },
+		{ "Hum",          { { kHumLevel, -30 }, { kHumBuzz, 100 } } },
+		{ "Crackle",      { { kCrackleDensity, 40 }, { kCrackleLevel, -20 } } },
+		{ "Whistle",      { { kWhistleLevel, -30 }, { kWhistleDrift, 100 }, { kWhistleKeying, 100 } } },
+		{ "Speaker",      { { kSpeakerAmount, 100 }, { kSpeakerSize, 4 } } },
+		{ "Horn",         { { kSpeakerAmount, 100 }, { kHornLength, 60 }, { kHornFeedback, 95 }, { kRattle, 100 }, { kSpeakerModes, 100 } } },
+		{ "Post filter",  { { kPostLowCut, 500 }, { kPostHighCut, 3000 } } },
+		{ "Echo",         { { kEchoLevel, -6 }, { kEchoFeedback, 90 }, { kEchoTime, 100 } } },
+		{ "Room",         { { kRoom, 100 } } },
+		{ "Width",        { { kWidth, 0 } } },
+		{ "Mix",          { { kMix, 50 }, { kDrive, 24 }, { kCurve, kCurveHard } } },
+		{ "Trim",         { { kOutputTrim, -3 } } },
+	};
+
+	const double fs = 44100.0;
+	const Stereo in = noiseSignal (fs, 3.0, 0.3);
+	const int third = in.frames () / 3;
+	for (const auto& bc : cases)
+	{
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		for (const auto& pv : bc.on)
+			setPlain (dsp, pv.id, pv.plain);
+		dsp.snapToTargets ();
+
+		Stereo out;
+		out.l.assign (in.l.size (), 0.0f);
+		out.r.assign (in.r.size (), 0.0f);
+		for (int pos = 0; pos < in.frames (); pos += 256)
+		{
+			if (pos >= third && pos < third + 256)
+				setDefaults (dsp);   // back to neutral, smoothly
+			const int n = std::min (256, in.frames () - pos);
+			const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+			float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+			dsp.process (ip, 2, op, 2, n);
+		}
+
+		bool changedSound = false;
+		for (int i = 0; i < third && ! changedSound; ++i)
+			changedSound = out.l[static_cast<std::size_t> (i)] != in.l[static_cast<std::size_t> (i)];
+		CHECK (changedSound, "%s: switching it on did nothing", bc.name);
+		CHECK (allFinite (out), "%s: non-finite output", bc.name);
+		CHECK (peakDb (out, 0, third) < 24.0, "%s: peak %.1f dBFS", bc.name, peakDb (out, 0, third));
+		CHECK (identical (in, out, 2 * third), "%s: not bit-identical after returning to neutral", bc.name);
+	}
+}
+
+//------------------------------------------------------------------------
+static void testSmoothing ()
+{
+	std::printf ("-- smoothing\n");
+	Dsp dsp;
+	dsp.setSampleRate (44100.0);
+	setPlain (dsp, kOutputTrim, -24.0);
+	dsp.snapToTargets ();
+
+	const int n = 44100;
+	std::vector<float> dc (static_cast<std::size_t> (n), 0.01f), o (static_cast<std::size_t> (n), 0.0f);
+	const float* ip[2] = { dc.data (), dc.data () };
+	float* op[2] = { o.data (), o.data () };
+	dsp.process (ip, 2, op, 1, 100);
+	setPlain (dsp, kOutputTrim, 24.0);   // a 48 dB jump
+	dsp.process (ip, 2, op, 1, n);
+
+	double worst = 0.0;
+	for (int i = 1; i < n; ++i)
+	{
+		const double a = o[static_cast<std::size_t> (i - 1)], b = o[static_cast<std::size_t> (i)];
+		worst = std::max (worst, std::fabs (b - a) / std::max (1e-12, std::fabs (a)));
+	}
+	std::printf ("   48 dB trim jump: worst step %.3f %% per sample\n", 100.0 * worst);
+	CHECK (worst <= 0.01, "trim smoother stepped %.3f %% in one sample", 100.0 * worst);
+	CHECK (near (o[static_cast<std::size_t> (n - 1)], 0.01 * dbToGain (24.0), 1e-4), "trim did not arrive");
+}
+
+//------------------------------------------------------------------------
+static void testRobustness ()
+{
+	std::printf ("-- robustness\n");
+	Dsp dsp;
+	dsp.setSampleRate (48000.0);
+	loadPreset (dsp, 3);   // the loud hailer: horn feedback, echo, drive
+	dsp.snapToTargets ();
+
+	float buf[2][64] = {};
+	float* op[2] = { buf[0], buf[1] };
+	const float* ip[2] = { buf[0], buf[1] };
+	dsp.process (ip, 2, op, 2, 0);
+	dsp.process (nullptr, 0, op, 2, 64);
+	float* half[2] = { buf[0], nullptr };
+	dsp.process (ip, 2, half, 2, 64);
+	dsp.process (ip, 2, nullptr, 2, 64);
+	dsp.process (ip, 1, op, 1, 64);
+	CHECK (true, "null buffers and zero frames survived");
+
+	// A NaN and an infinity in the input must not poison the chain.
+	Stereo in = noiseSignal (48000.0, 0.5);
+	in.l[100] = std::nanf ("");
+	in.r[200] = INFINITY;
+	in.l[300] = -INFINITY;
+	const Stereo out = run (dsp, in);
+	CHECK (allFinite (out), "non-finite input leaked through");
+	CHECK (rmsDb (out, out.frames () / 2) > -60.0, "chain went silent after the NaN");
+
+	// And at the default patch a sanitised NaN is silence, the rest exact.
+	Dsp clean;
+	clean.setSampleRate (48000.0);
+	const Stereo o2 = run (clean, in);
+	CHECK (o2.l[100] == 0.0f && o2.l[101] == in.l[101], "NaN not replaced by silence");
+
+	CHECK (ScopedFlushDenormals::supported (), "no denormal guard on this architecture");
+}
+
+//------------------------------------------------------------------------
+static void testLpc ()
+{
+	std::printf ("-- LPC\n");
+	// An AR(2) resonance, recovered by Levinson.
+	const double a1 = -1.6, a2 = 0.8;
+	Random rng (9);
+	std::vector<double> x (20000, 0.0);
+	for (std::size_t n = 2; n < x.size (); ++n)
+		x[n] = rng.bipolar () - a1 * x[n - 1] - a2 * x[n - 2];
+	double r[3] = { 0, 0, 0 };
+	for (int lag = 0; lag < 3; ++lag)
+		for (std::size_t n = static_cast<std::size_t> (lag); n < x.size (); ++n)
+			r[lag] += x[n] * x[n - static_cast<std::size_t> (lag)];
+	double k[3], a[3];
+	levinsonDurbin (r, 2, k, a);
+	CHECK (near (a[1], a1, 0.03) && near (a[2], a2, 0.03), "Levinson got %.3f %.3f", a[1], a[2]);
+	double a2b[3];
+	reflectionToPredictor (k, 2, a2b);
+	CHECK (near (a2b[1], a[1], 1e-12) && near (a2b[2], a[2], 1e-12), "step-up disagrees with Levinson");
+
+	// The vocoder on the synthetic voice: voiced frames, the right pitch,
+	// and a level near the input's.
+	for (double fs : { 44100.0, 48000.0, 96000.0 })
+	{
+		SpeechVocoder v;
+		v.setSampleRate (fs);
+		v.setSettings (kVocoderLpc, 20.0, 10, 100.0);
+		VoicedDetector det;
+		det.setSampleRate (fs);
+		const Stereo in = voiceSignal (fs, 1.2, 0.0);
+		std::vector<float> o (in.l.size ());
+		int voicedFrames = 0, frames = 0, goodPitch = 0;
+		bool lastVoiced = false;
+		int lastPeriod = 0;
+		for (int i = 0; i < in.frames (); ++i)
+		{
+			const bool vd = det.process (in.l[static_cast<std::size_t> (i)]);
+			o[static_cast<std::size_t> (i)] = static_cast<float> (v.process (in.l[static_cast<std::size_t> (i)], vd));
+			if (v.lastFrameVoiced () != lastVoiced || v.lastPeriod () != lastPeriod || i % 882 == 0)
+			{
+				lastVoiced = v.lastFrameVoiced ();
+				lastPeriod = v.lastPeriod ();
+			}
+			if (i % static_cast<int> (0.02 * fs) == 0 && i > 0)
+			{
+				++frames;
+				if (v.lastFrameVoiced ())
+				{
+					++voicedFrames;
+					const double f0 = v.internalRate () / v.lastPeriod ();
+					if (f0 > 105.0 && f0 < 135.0)
+						++goodPitch;
+				}
+			}
+		}
+		Stereo so;
+		so.l = o;
+		so.r = o;
+		const double gain = rmsDb (so) - rmsDb (in);
+		std::printf ("   %.0f Hz: decimate by %d to %.0f Hz, %d/%d frames voiced, %d with pitch 105-135 Hz, level %+.1f dB\n",
+		             fs, v.decimation (), v.internalRate (), voicedFrames, frames, goodPitch, gain);
+		CHECK (allFinite (so), "LPC output not finite at %.0f", fs);
+		CHECK (voicedFrames > frames / 3, "too few voiced frames at %.0f", fs);
+		CHECK (goodPitch > voicedFrames * 3 / 4, "pitch wrong at %.0f", fs);
+		CHECK (std::fabs (gain) < 6.0, "LPC level off by %.1f dB at %.0f", gain, fs);
+	}
+
+	// Robot mode makes sound at about the voice's level.
+	{
+		SpeechVocoder v;
+		v.setSampleRate (44100.0);
+		v.setSettings (kVocoderRobot, 20.0, 16, 90.0);
+		VoicedDetector det;
+		det.setSampleRate (44100.0);
+		const Stereo in = voiceSignal (44100.0, 1.2, 0.0);
+		Stereo so = in;
+		for (int i = 0; i < in.frames (); ++i)
+			so.l[static_cast<std::size_t> (i)] = so.r[static_cast<std::size_t> (i)] =
+				static_cast<float> (v.process (in.l[static_cast<std::size_t> (i)], det.process (in.l[static_cast<std::size_t> (i)])));
+		const double gain = rmsDb (so, in.frames () / 2) - rmsDb (in, in.frames () / 2);
+		std::printf ("   robot: level %+.1f dB\n", gain);
+		CHECK (allFinite (so) && std::fabs (gain) < 6.0, "robot level %+.1f dB", gain);
+	}
+}
+
+//------------------------------------------------------------------------
+static void testPresets ()
+{
+	std::printf ("-- factory presets\n");
+	const int count = factoryPresetCount ();
+	CHECK (count == 15, "preset count %d", count);
+	std::set<std::string> names;
+	for (int p = 0; p < count; ++p)
+	{
+		CHECK (names.insert (factoryPresetName (p)).second, "duplicate preset name %s", factoryPresetName (p));
+		int n = 0;
+		const PresetValue* list = factoryPresetList (p, n);
+		std::set<ParamID> ids;
+		for (int i = 0; i < n; ++i)
+		{
+			const ParamDef& d = paramDef (list[i].id);
+			CHECK (list[i].id < kNumParams, "%s: bad id", factoryPresetName (p));
+			CHECK (ids.insert (list[i].id).second, "%s: %s twice", factoryPresetName (p), d.title);
+			CHECK (list[i].plain >= d.plainMin && list[i].plain <= d.plainMax,
+			       "%s: %s = %g outside %g..%g", factoryPresetName (p), d.title, list[i].plain, d.plainMin, d.plainMax);
+		}
+		// Both index conventions decode to the same preset.
+		CHECK (presetIndexFromNormalized (presetNormalizedFromIndex (p)) == p, "VST3 index %d", p);
+		CHECK (presetIndexFromNormalized (static_cast<float> (p) / static_cast<float> (count)) == p, "AU index %d", p);
+	}
+	CHECK (presetIndexFromNormalized (-1.0) == 0 && presetIndexFromNormalized (2.0) == count - 1, "index clamps");
+
+	// Level of each preset on the synthetic voice. The voice is -12 dBFS
+	// peak; the aim is a similar loudness out, and never a clip.
+	const double fs = 44100.0;
+	const Stereo in = voiceSignal (fs);
+	const int voiceEnd = static_cast<int> (2.4 * fs);
+	const double inRms = rmsDb (in, 0, voiceEnd);
+	std::printf ("   input: peak %.1f dBFS, RMS %.1f dBFS\n", peakDb (in), inRms);
+	std::printf ("   %-24s %8s %9s %10s\n", "preset", "peak", "RMS diff", "after end");
+	for (int p = 0; p < count; ++p)
+	{
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		loadPreset (dsp, p);
+		dsp.reset ();
+		const Stereo out = run (dsp, in, 512);
+		const double pk = peakDb (out, 0, voiceEnd);
+		const double diff = rmsDb (out, 0, voiceEnd) - inRms;
+		const double after = rmsDb (out, voiceEnd + static_cast<int> (0.25 * fs), voiceEnd + static_cast<int> (0.45 * fs));
+		std::printf ("   %-24s %6.1f dB %+7.1f dB %7.1f dB\n", factoryPresetName (p), pk, diff, after);
+		CHECK (allFinite (out), "%s: non-finite", factoryPresetName (p));
+		CHECK (pk < -1.0, "%s: peaks at %.1f dBFS", factoryPresetName (p), pk);
+		CHECK (std::fabs (diff) < 1.5, "%s: level is %+.1f dB from the input", factoryPresetName (p), diff);
+	}
+
+	// Other rates: every preset stays finite and does not clip.
+	for (double rate : { 22050.0, 48000.0, 96000.0 })
+		for (int p = 0; p < count; ++p)
+		{
+			Dsp dsp;
+			dsp.setSampleRate (rate);
+			loadPreset (dsp, p);
+			dsp.reset ();
+			const Stereo vin = voiceSignal (rate, 1.2, 0.3);
+			const Stereo out = run (dsp, vin, 480);
+			CHECK (allFinite (out) && peakDb (out) < 0.0, "%s at %.0f Hz: peak %.1f", factoryPresetName (p), rate, peakDb (out));
+		}
+}
+
+//------------------------------------------------------------------------
+static void testSquelch ()
+{
+	std::printf ("-- squelch and beep\n");
+	const double fs = 44100.0;
+	const Stereo in = voiceSignal (fs);
+	const int voiceEnd = static_cast<int> (2.4 * fs);
+
+	const auto tailEnergy = [&] (double tailMs, double beepDb) {
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		setPlain (dsp, kSquelchTail, tailMs);
+		setPlain (dsp, kTailLevel, -12.0);
+		setPlain (dsp, kBeepLevel, beepDb);
+		dsp.snapToTargets ();
+		const Stereo out = run (dsp, in, 256);
+		// The gate hangs on 220 ms; look just after.
+		return rmsDb (out, voiceEnd + static_cast<int> (0.25 * fs), voiceEnd + static_cast<int> (0.6 * fs));
+	};
+	const double none = tailEnergy (0.0, -90.0);
+	const double tail = tailEnergy (300.0, -90.0);
+	const double beep = tailEnergy (0.0, -12.0);
+	std::printf ("   after the voice: nothing %.1f dB, tail %.1f dB, beep %.1f dB\n", none, tail, beep);
+	CHECK (tail > none + 30.0, "no squelch tail after the voice");
+	CHECK (beep > none + 30.0, "no beep after the voice");
+}
+
+//------------------------------------------------------------------------
+int main ()
+{
+	testParamTable ();
+	testPassThrough ();
+	testBlocks ();
+	testSmoothing ();
+	testRobustness ();
+	testLpc ();
+	testSquelch ();
+	testPresets ();
+	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
+	return gFailures == 0 ? 0 : 1;
+}
