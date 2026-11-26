@@ -1,21 +1,22 @@
 //------------------------------------------------------------------------
-// VocalProcessor - a plain working editor
+// VocalProcessor - the editor: the black panel
 //
-// WHY THIS EXISTS BEFORE THE REAL PANEL. Steinberg's AU wrapper always
-// advertises a Cocoa view, and when the host asks for it the wrapper calls
-// createView(); if that returns null, its failure path does
-// `[self dealloc]` on a half-built NSView and the HOST crashes
-// (AUView::ObjCClass::initWithEditController -> dealloc, EXC_BAD_ACCESS -
-// seen in SimpleDaw on 26 Nov 2026). So an AU built from this template
-// MUST have an editor, even a plain one. This is that: every parameter as
-// a labelled slider or menu, grouped by block, plus the preset menu.
+// After R2Synth's Polivoks-style panel, in Andy's 70s sci-fi lettering.
+// The layout is data, in VocalProcessorLayout.h; the views are in
+// VocalProcessorPanelViews.h. Every control's tag is its ParamID, and a
+// timer brings the panel along when the host, automation or a preset
+// moves a parameter.
 //
-// Every control's tag is its ParamID. A timer brings the controls along
-// when the host, automation or a preset moves a parameter.
+// AN AU BUILT FROM THIS TEMPLATE MUST HAVE AN EDITOR. Steinberg's AU
+// wrapper always advertises a Cocoa view; when createView() returns null
+// its failure path does `[self dealloc]` on a half-built NSView and the
+// HOST crashes (AUView::ObjCClass::initWithEditController -> dealloc,
+// EXC_BAD_ACCESS - SimpleDaw, 26 Nov 2026, before this editor existed).
 //------------------------------------------------------------------------
 
 #pragma once
 
+#include "VocalProcessorParams.h"
 #include "public.sdk/source/vst/vstguieditor.h"
 #include "vstgui/vstgui.h"
 
@@ -24,6 +25,11 @@
 namespace VocalProcessor {
 
 class Controller;
+
+namespace Panel {
+class Scope;
+class PresetDisplay;
+}
 
 //------------------------------------------------------------------------
 class Editor : public Steinberg::Vst::VSTGUIEditor, public VSTGUI::IControlListener
@@ -38,25 +44,20 @@ public:
 	void controlBeginEdit (VSTGUI::CControl* control) SMTG_OVERRIDE;
 	void controlEndEdit (VSTGUI::CControl* control) SMTG_OVERRIDE;
 
-	static constexpr int kEditorWidth = 1240;   // not kWidth: that is a ParamID
-	static constexpr int kEditorHeight = 530;
+	/** Build every view into `target` without opening it - open() calls
+	    this, and so can a tool that renders the panel to a picture. */
+	void buildViews (VSTGUI::CFrame* target);
 
 private:
-	struct Row
-	{
-		VSTGUI::CControl* control = nullptr;   // slider or menu
-		VSTGUI::CParamDisplay* display = nullptr;
-		int menuCount = 0;                      // > 0 for a menu
-	};
-
-	void addGroup (VSTGUI::CFrame* frame, const char* title, std::initializer_list<int> ids, int column, int& y);
-	void addRow (VSTGUI::CFrame* frame, int id, int x, int y);
 	void refresh ();
-	double toNormalized (const Row& row) const;
-	void showNormalized (Row& row, double normalized);
+	void updateResponse ();
 
 	Controller* mController;
-	std::vector<Row> mRows;
+	std::vector<VSTGUI::CControl*> mControls;
+	Panel::Scope* mScope = nullptr;
+	Panel::PresetDisplay* mPreset = nullptr;
+	double mShown[kNumParams];
+	bool mResponseValid = false;
 	VSTGUI::SharedPointer<VSTGUI::CVSTGUITimer> mTimer;
 };
 

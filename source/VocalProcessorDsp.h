@@ -190,4 +190,14 @@ private:
 };
 
 //------------------------------------------------------------------------
+/** THE PANEL'S RESPONSE SCREEN: the gain, in dB, of the chain's linear
+    filters - pre-filter, honk, speaker (blended by its Amount),
+    post-filter, plus input gain and trim - at each of `freqs`, for the
+    INTERNAL parameter values `p` (indexed by Param). It designs its
+    filters with the same functions the chain does, so the picture is the
+    sound's. Drive, codec, noise and space are not linear, and are not in
+    it. SDK-free, so the tests can check it against the chain. */
+void chainResponse (const double* p, double fs, const double* freqs, int count, double* outDb);
+
+//------------------------------------------------------------------------
 } // namespace VocalProcessor

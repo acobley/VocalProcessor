@@ -5,7 +5,7 @@
 //
 //   clang++ -std=c++17 -fobjc-arc tools/au-view-check.mm -framework AppKit \
 //       -framework AudioToolbox -framework CoreAudioKit -o /tmp/au-view-check
-//   /tmp/au-view-check /tmp/vp-editor.png
+//   /tmp/au-view-check /tmp/vp-editor.png [preset index]
 #import <AppKit/AppKit.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <AudioUnit/AUCocoaUIView.h>
@@ -42,6 +42,12 @@ int main (int argc, const char** argv)
 		{
 			std::printf ("could not load the AU\n");
 			return 1;
+		}
+		if (argc > 2)
+		{
+			// Optional: a factory preset to show in the picture.
+			AUPreset first = { atoi (argv[2]), CFSTR ("") };
+			AudioUnitSetProperty (au, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &first, sizeof first);
 		}
 		for (int pass = 0; pass < 2; ++pass)
 		{

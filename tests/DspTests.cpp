@@ -22,6 +22,7 @@
 #include "DenormalGuard.h"
 #include "SpeechVocoder.h"
 #include "VocalProcessorDsp.h"
+#include "VocalProcessorLayout.h"
 #include "VocalProcessorParams.h"
 #include "VocalProcessorPresets.h"
 
@@ -623,6 +624,116 @@ static void testSquelch ()
 }
 
 //------------------------------------------------------------------------
+// The panel's layout: the only way to check it without opening a host.
+//------------------------------------------------------------------------
+static bool inside (const Layout::Box& b, const Layout::Rect& r)
+{
+	return b.left >= r.left && b.right <= r.right && b.top >= r.top && b.bottom <= r.bottom;
+}
+
+static void testLayout ()
+{
+	using namespace Layout;
+	std::printf ("-- panel layout\n");
+	std::printf ("   panel %d x %d\n", kEditorWidth, kEditorHeight);
+	CHECK (rowWidth (0) == rowWidth (5), "the two rows differ: %d and %d", rowWidth (0), rowWidth (5));
+
+	std::set<ParamID> seen;
+	for (int i = 0; i < kNumControls; ++i)
+	{
+		const Control& c = kControls[i];
+		CHECK (seen.insert (c.id).second, "%s twice on the panel", c.label);
+		const Rect r = controlRect (c);
+		const Rect s = sectionRect (c.section);
+		CHECK (r.left >= s.left && r.right <= s.right && r.top >= s.top && r.bottom <= s.bottom,
+		       "%s outside its section", c.label);
+		if (c.section == 0)
+			CHECK (c.row > 0, "%s under the response screen", c.label);
+		for (int j = 0; j < i; ++j)
+		{
+			const Rect o = controlRect (kControls[j]);
+			const bool overlap = r.left < o.right && o.left < r.right && r.top < o.bottom && o.top < r.bottom;
+			CHECK (! overlap, "%s overlaps %s", c.label, kControls[j].label);
+		}
+		CHECK (Lettering::width (c.label, kTextLabel) <= r.width () - 2, "label %s too wide", c.label);
+
+		if (c.kind == Kind::Knob)
+		{
+			// The widest reading over the whole travel must fit the cell.
+			const ParamDef& d = paramDef (c.id);
+			double widest = 0.0;
+			std::string worst;
+			for (int k = 0; k <= 200; ++k)
+			{
+				char buf[64];
+				formatValue (d, k / 200.0, buf, sizeof buf);
+				std::string text = buf;
+				const bool word = d.offText != nullptr && text == d.offText;
+				if (! word && d.units[0] != '\0')
+					text += std::string (" ") + d.units;
+				const double w = Lettering::width (text, kTextValue);
+				if (w > widest)
+				{
+					widest = w;
+					worst = text;
+				}
+			}
+			CHECK (widest <= r.width () - 2, "%s reading '%s' is %.0f px in a %d px cell", c.label, worst.c_str (), widest, r.width ());
+		}
+		else
+		{
+			const Selector g = selectorOf (c);
+			for (int k = 0; k < g.positions; ++k)
+			{
+				const std::string name = c.names ? c.names[k] : paramDef (c.id).names[k];
+				const Box b = selectorLabelBox (g, k, name);
+				CHECK (inside (b, s), "%s position '%s' leaves the section", c.label, name.c_str ());
+				CHECK (b.left >= r.left - 22.0 && b.right <= r.right + 22.0, "%s position '%s' past the view's overhang", c.label, name.c_str ());
+			}
+		}
+	}
+	// Every parameter is on the panel.
+	for (ParamID id = 0; id < kNumParams; ++id)
+		CHECK (seen.count (id) == 1, "%s is not on the panel", kParams[id].title);
+	CHECK (seen.count (kBypass) == 1, "bypass is not on the panel");
+
+	// The response screen is the chain's own: a sine through the filters
+	// alone comes out at the level the screen says.
+	{
+		Dsp dsp;
+		const double fs = 48000.0;
+		dsp.setSampleRate (fs);
+		const PresetValue on[] = { { kLowCut, 300 }, { kLowCutSlope, kSlope24 }, { kHonkGain, 6 }, { kHonkFreq, 1500 },
+		                           { kSpeakerAmount, 100 }, { kSpeakerSize, 6 }, { kSpeakerModes, 50 }, { kPostHighCut, 3000 } };
+		for (const auto& pv : on)
+			setPlain (dsp, pv.id, pv.plain);
+		dsp.snapToTargets ();
+		double internal[kNumParams];
+		for (ParamID id = 0; id < kNumParams; ++id)
+			internal[id] = dsp.parameter (id);
+		for (double f : { 150.0, 700.0, 1500.0, 2500.0, 5000.0 })
+		{
+			double db = 0.0;
+			chainResponse (internal, fs, &f, 1, &db);
+			Dsp run1;
+			run1.setSampleRate (fs);
+			for (const auto& pv : on)
+				setPlain (run1, pv.id, pv.plain);
+			run1.reset ();
+			Stereo in;
+			const int n = static_cast<int> (fs);
+			in.l.resize (static_cast<std::size_t> (n));
+			for (int i = 0; i < n; ++i)
+				in.l[static_cast<std::size_t> (i)] = static_cast<float> (0.1 * std::sin (kTwoPi * f * i / fs));
+			in.r = in.l;
+			const Stereo out = run (run1, in);
+			const double measured = rmsDb (out, n / 2) - rmsDb (in, n / 2);
+			CHECK (std::fabs (measured - db) < 0.2, "screen says %.2f dB at %.0f Hz, the chain makes %.2f", db, f, measured);
+		}
+	}
+}
+
+//------------------------------------------------------------------------
 int main ()
 {
 	testParamTable ();
@@ -633,6 +744,7 @@ int main ()
 	testLpc ();
 	testSquelch ();
 	testPresets ();
+	testLayout ();
 	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

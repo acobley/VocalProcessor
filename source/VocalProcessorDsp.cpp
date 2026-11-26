@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstring>
 #include <limits>
 
@@ -38,6 +39,42 @@ const double* qsFor (int slope)
 		case kSlope48: return kQs48;
 		default:       return kQs12;
 	}
+}
+
+//------------------------------------------------------------------------
+// FILTER DESIGN, shared by the chain and by chainResponse() - so the
+// curve on the panel's screen is drawn from the very coefficients the
+// sound is made with.
+//------------------------------------------------------------------------
+void designCut (Biquad* sections, bool lowPass, int slope, double fs, double f, double res)
+{
+	const int n = sectionsFor (slope);
+	const double* qs = qsFor (slope);
+	for (int s = 0; s < n; ++s)
+	{
+		const double q = qs[s] * (s == n - 1 ? 1.0 + 5.0 * res : 1.0);
+		if (slope == kSlope6)
+			lowPass ? sections[s].setLowPass1 (fs, f) : sections[s].setHighPass1 (fs, f);
+		else
+			lowPass ? sections[s].setLowPass (fs, f, q) : sections[s].setHighPass (fs, f, q);
+	}
+}
+
+/** Cone resonance falls as the cone grows: 160 Hz for 10 cm, 80 Hz for
+    20 cm, 400 Hz for a 4 cm earpiece. The box raises its Q, as a sealed
+    enclosure does, and adds a boxy peak. Modes add two uneven peaks. */
+void designSpeaker (Biquad& high, Biquad& boxPeak, Biquad* modePeaks, Biquad& low,
+                    double fs, double size, double box, double modes)
+{
+	const double fr = 1600.0 / size;
+	const double fb = 5000.0 / size;
+	const double fhi = 9000.0 * std::pow (10.0 / size, 0.4);
+	const double fm = 9000.0 / std::pow (size, 0.6);
+	high.setHighPass (fs, fr, 0.9 + 1.1 * box);
+	boxPeak.setPeak (fs, fb, 1.4, 9.0 * box);
+	low.setLowPass (fs, fhi, 0.8);
+	modePeaks[0].setPeak (fs, fm, 3.0 + 5.0 * modes, 10.0 * modes);
+	modePeaks[1].setPeak (fs, fm * 1.83, 3.0 + 5.0 * modes, 7.0 * modes);
 }
 
 // Niemitalo's coefficients, squared when used.
@@ -424,23 +461,8 @@ void Dsp::updateCoefficients ()
 		const double res = sm (kCornerResonance);
 		for (auto& ch : mCh)
 		{
-			const int nl = sectionsFor (mLowSlope), nh = sectionsFor (mHighSlope);
-			const double* ql = qsFor (mLowSlope);
-			const double* qh = qsFor (mHighSlope);
-			for (int s = 0; s < nl; ++s)
-			{
-				if (mLowSlope == kSlope6)
-					ch.lowCut[s].setHighPass1 (fs, sm (kLowCut));
-				else
-					ch.lowCut[s].setHighPass (fs, sm (kLowCut), ql[s] * (s == nl - 1 ? 1.0 + 5.0 * res : 1.0));
-			}
-			for (int s = 0; s < nh; ++s)
-			{
-				if (mHighSlope == kSlope6)
-					ch.highCut[s].setLowPass1 (fs, sm (kHighCut));
-				else
-					ch.highCut[s].setLowPass (fs, sm (kHighCut), qh[s] * (s == nh - 1 ? 1.0 + 5.0 * res : 1.0));
-			}
+			designCut (ch.lowCut, false, mLowSlope, fs, sm (kLowCut), res);
+			designCut (ch.highCut, true, mHighSlope, fs, sm (kHighCut), res);
 		}
 	}
 	if (changed ({ kHonkFreq, kHonkGain, kHonkQ }))
@@ -531,24 +553,9 @@ void Dsp::updateCoefficients ()
 	// Speaker.
 	if (mSpeakerOn && changed ({ kSpeakerSize, kSpeakerBox, kSpeakerModes, kHornLength, kHornFeedback }))
 	{
-		const double size = sm (kSpeakerSize);
-		const double box = sm (kSpeakerBox);
-		const double modes = sm (kSpeakerModes);
-		// Cone resonance falls as the cone grows: 160 Hz for 10 cm, 80 Hz
-		// for 20 cm, 400 Hz for a 4 cm earpiece. The box raises its Q, as
-		// a sealed enclosure does.
-		const double fr = 1600.0 / size;
-		const double fb = 5000.0 / size;
-		const double fhi = 9000.0 * std::pow (10.0 / size, 0.4);
-		const double fm = 9000.0 / std::pow (size, 0.6);
 		for (auto& ch : mCh)
-		{
-			ch.spkHigh.setHighPass (fs, fr, 0.9 + 1.1 * box);
-			ch.spkBox.setPeak (fs, fb, 1.4, 9.0 * box);
-			ch.spkLow.setLowPass (fs, fhi, 0.8);
-			ch.spkMode[0].setPeak (fs, fm, 3.0 + 5.0 * modes, 10.0 * modes);
-			ch.spkMode[1].setPeak (fs, fm * 1.83, 3.0 + 5.0 * modes, 7.0 * modes);
-		}
+			designSpeaker (ch.spkHigh, ch.spkBox, ch.spkMode, ch.spkLow, fs, sm (kSpeakerSize),
+			               sm (kSpeakerBox), sm (kSpeakerModes));
 		mHornDelay = 2.0 * sm (kHornLength) * 0.01 / 343.0 * fs;
 		const double fbk = sm (kHornFeedback);
 		mHornNorm = std::sqrt (1.0 - fbk * fbk);
@@ -1180,6 +1187,50 @@ void Dsp::process (const float* const* in, int inChannels,
 			}
 		}
 		pos += n;
+	}
+}
+
+//------------------------------------------------------------------------
+// The panel's response screen.
+//------------------------------------------------------------------------
+void chainResponse (const double* p, double fs, const double* freqs, int count, double* outDb)
+{
+	Biquad low[4], high[4], honk, spkHigh, spkBox, spkMode[2], spkLow, postLow, postHigh;
+	const int lowSlope = static_cast<int> (p[kLowCutSlope] + 0.5);
+	const int highSlope = static_cast<int> (p[kHighCutSlope] + 0.5);
+	const bool lowOn = p[kLowCut] > kCutOffLow, highOn = p[kHighCut] < kCutOffHigh;
+	designCut (low, false, lowSlope, fs, p[kLowCut], p[kCornerResonance]);
+	designCut (high, true, highSlope, fs, p[kHighCut], p[kCornerResonance]);
+	honk.setPeak (fs, p[kHonkFreq], p[kHonkQ], p[kHonkGain]);
+	const double amount = p[kSpeakerAmount];
+	designSpeaker (spkHigh, spkBox, spkMode, spkLow, fs, p[kSpeakerSize], p[kSpeakerBox], p[kSpeakerModes]);
+	postLow.setHighPass (fs, p[kPostLowCut], 0.70710678);
+	postHigh.setLowPass (fs, p[kPostHighCut], 0.70710678);
+
+	for (int i = 0; i < count; ++i)
+	{
+		const double f = freqs[i];
+		std::complex<double> h (1.0, 0.0);
+		if (lowOn)
+			for (int s = 0; s < sectionsFor (lowSlope); ++s)
+				h *= low[s].response (fs, f);
+		if (highOn)
+			for (int s = 0; s < sectionsFor (highSlope); ++s)
+				h *= high[s].response (fs, f);
+		if (p[kHonkGain] != 0.0)
+			h *= honk.response (fs, f);
+		if (amount > 0.0)
+		{
+			std::complex<double> s = spkHigh.response (fs, f) * spkBox.response (fs, f) * spkLow.response (fs, f);
+			if (p[kSpeakerModes] > 0.0)
+				s *= spkMode[0].response (fs, f) * spkMode[1].response (fs, f);
+			h *= 1.0 + amount * (s - 1.0);
+		}
+		if (p[kPostLowCut] > kCutOffLow)
+			h *= postLow.response (fs, f);
+		if (p[kPostHighCut] < kCutOffHigh)
+			h *= postHigh.response (fs, f);
+		outDb[i] = 20.0 * std::log10 (std::abs (h) + 1e-12) + p[kInputGain] + p[kOutputTrim];
 	}
 }
 

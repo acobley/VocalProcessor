@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdint>
 #include <vector>
 
@@ -144,6 +145,14 @@ public:
 	{
 		const double k = std::tan (kPi * clampFreq (fs, f) / fs);
 		set (1.0, -1.0, 0.0, k + 1.0, k - 1.0, 0.0);
+	}
+
+	/** Complex response at f. */
+	std::complex<double> response (double fs, double f) const
+	{
+		const std::complex<double> e1 = std::polar (1.0, -kTwoPi * f / fs);
+		const std::complex<double> e2 = e1 * e1;
+		return (b0 + b1 * e1 + b2 * e2) / (1.0 + a1 * e1 + a2 * e2);
 	}
 
 	/** Magnitude response at f, for the tests. */

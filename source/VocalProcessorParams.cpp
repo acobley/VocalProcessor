@@ -231,7 +231,7 @@ void formatValue (const ParamDef& def, double normalized, char* out, std::size_t
 		return;
 	out[0] = '\0';
 
-	const double plain = def.toPlain (normalized);
+	double plain = def.toPlain (normalized);
 
 	if ((def.type == ParamType::Enum || def.type == ParamType::Bool) && def.names != nullptr)
 	{
@@ -251,21 +251,28 @@ void formatValue (const ParamDef& def, double normalized, char* out, std::size_t
 		}
 	}
 
-	// Enough digits to see a change, no more.
+	// Enough digits to see a change, no more - and a plain "0" for zero,
+	// so the panel does not fill with "0.000 %".
 	const double a = std::fabs (plain);
+	const bool percent = std::strcmp (def.units, "%") == 0;
+	const bool db = std::strcmp (def.units, "dB") == 0;
 	int decimals;
-	if (def.type == ParamType::Int)
+	if (def.type == ParamType::Int || a < 1e-9)
 		decimals = 0;
-	else if (a >= 1000.0)
-		decimals = 0;
+	else if (db)
+		decimals = 1;
+	else if (percent)
+		decimals = (a >= 10.0) ? 0 : 1;
 	else if (a >= 100.0)
-		decimals = (std::strcmp (def.units, "Hz") == 0) ? 0 : 1;
+		decimals = 0;
 	else if (a >= 10.0)
 		decimals = 1;
 	else if (a >= 1.0)
 		decimals = 2;
 	else
 		decimals = 3;
+	if (a < 1e-9)
+		plain = 0.0;   // never "-0"
 
 	std::snprintf (out, outSize, "%.*f", decimals, plain);
 }

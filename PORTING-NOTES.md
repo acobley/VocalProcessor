@@ -15,7 +15,7 @@ was decided, what was measured, and what was deliberately left out.
 | Effect or instrument | **Effect**, `aufx`, `PlugType::kFxDistortion` | It processes its input; no event bus |
 | Bus layout | **Stereo in, stereo out only** | The design's suggestion. `setBusArrangements` accepts exactly that, and `au-info.plist` lists exactly `2/2` - the template's extra `1/1` was removed so auval and the VST3 agree |
 | Name and codes | `VocalProcessor`, manufacturer `AECo`, subtype **`VoPr`** | `AECo` is shared by all the AE Cobley plug-ins; the subtype is new. Checked against every `au-info.plist` under `~/DXi-DEv`: SpyB, SDub, FTrn, VcFl, WVnl, SmDr, FDrm, MLud, Prj6, SiSy are taken, VoPr is not |
-| Editor | **Later** | The template's order: a validating plug-in first, the DSP tested block by block, then the panel. Hosts show their generic parameter panel meanwhile |
+| Editor | **The black panel** (added 26 Nov 2026) | After R2Synth's Polivoks-style design, in the 70s sci-fi lettering. See section 11 |
 | Folder | `~/DXi-DEv/VocalProcessor` | As asked, rather than the usual `<Name>-VSTi` |
 
 ## 2. Permanent identity
@@ -244,8 +244,6 @@ the card's figure.
 - **No processor/controller messages.** None are needed yet. A message sent
   from `process()` is discarded by the host's connection proxy; the note in
   `VocalProcessorIDs.h` says what to do instead.
-- **No editor.** When one is added: in `editorDestroyed`, `dynamic_cast`
-  returns null inside `~EditorView()`, so compare upcast pointers.
 - **No oversampling.** Hard, Fold and Rectify drive alias at high drive.
   For a lo-fi effect it is mostly part of the sound; 2x oversampling round
   the shaper is the fix if it is not.
@@ -295,3 +293,52 @@ VST3 SDK `v3.8.1_build_84`, AudioUnitSDK `AudioUnitSDK-1.1.0`. Delete
 The build links `VocalProcessor.vst3` into `~/Library/Audio/Plug-Ins/VST3`
 and copies `VocalProcessor.component` into
 `~/Library/Audio/Plug-Ins/Components`, as the template does.
+
+## 11. The editor: the black panel
+
+`docs/panel.png` is the panel with the Loud Hailer preset loaded, rendered
+by `tools/au-view-check.mm` through the real AU.
+
+**WHY AN AU FROM THIS TEMPLATE MUST HAVE AN EDITOR.** The first build had
+none, and opening its UI crashed SimpleDaw: Steinberg's AU wrapper always
+advertises a Cocoa view, and when `createView()` returns null its failure
+path (`AUView::ObjCClass::initWithEditController`) does `[self dealloc]`
+on a half-built NSView - EXC_BAD_ACCESS in the *host*. The validator and
+auval never open a view, so neither catches it. `tools/au-view-check.mm`
+does: it opens the view the way an AU host does, twice, and picks a
+preset while it is open.
+
+The design is R2Synth's black panel (`R2Synth-VSTi/Designs/
+R2Synth-Polivoks-1b-SciFiLettering.png`): matte black, white printing,
+boxed sections with their titles in their own boxes, black knurled knobs
+with printed scales, chicken-head selectors with the set position in red,
+an OLED screen, chevrons for the signal's direction, and every letter in
+Andy's 70s sci-fi lettering. Carried across from R2Synth (read only):
+`SciFiLettering.h` as it was, and from `R2SynthPanelViews` the lettering
+renderer, the Knob, the RotarySwitch and the Scope, without the worn-panel
+marks. Changed here:
+
+- **Selectors take up to five positions** (Curve has five, the slopes
+  four). A selector's view is 22 px wider than its cell each side, so its
+  printed names are not clipped, and `hitTest` limits clicks to the cell.
+- **The response screen** in PRE-FILTER draws the gain of every linear
+  filter in the chain - pre-filter, honk, speaker (by its Amount),
+  post-filter, input gain and trim. `chainResponse()` in the DSP designs
+  those filters with the *same functions the chain uses*, and the tests
+  hold the screen to the chain within 0.2 dB with real sines.
+- **The preset display** in the header: `< 04 LOUD HAILER >`. The arrows
+  step, the name opens the whole list, and a `*` follows the name once a
+  knob has moved away from the preset.
+- Readings are the host's own text for each value (the controller's
+  `getParamStringByValue`), so panel and host agree. Zero reads "0", not
+  "0.000 %".
+
+The layout is data, in `VocalProcessorLayout.h` (no VSTGUI), and
+`DspTests` checks it: every parameter and Bypass on the panel exactly
+once, every control inside its section, no two overlapping, every label
+and **the widest reading over each knob's whole travel** fitting its
+cell, and every selector's position names inside the section.
+
+Verified 26 Nov 2026: `tools/au-view-check` opens the AU view (1396 x
+720) twice with no crash; Steinberg's `editorhost` opened the VST3's view
+at the same size and was still running after four seconds.
