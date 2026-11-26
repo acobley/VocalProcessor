@@ -1,0 +1,201 @@
+//------------------------------------------------------------------------
+// VocalProcessor - edit controller implementation
+//------------------------------------------------------------------------
+
+#include "VocalProcessorController.h"
+#include "VocalProcessorIDs.h"
+#include "VocalProcessorPresets.h"
+
+#include "base/source/fstreamer.h"
+#include "pluginterfaces/base/ustring.h"
+#include "public.sdk/source/vst/vstparameters.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+
+namespace VocalProcessor {
+
+namespace {
+
+constexpr int32 kStateVersion = 1;   // must match VocalProcessorProcessor.cpp
+
+//------------------------------------------------------------------------
+/** A parameter that asks the table for everything: the taper (most of
+    these are logarithmic, which RangeParameter cannot express), the
+    display text and the parsing of what the user types.
+
+    NEVER pass a null title or units to a Parameter: the constructor hands
+    both to UString::assign, which reads src[0] with no null check, and
+    the crash surfaces as the VALIDATOR segfaulting during the post-build
+    step. The table's strings are never null, and the units passed here
+    are "" because the unit goes into the value text instead - otherwise
+    an "Off" low cut reads "Off Hz". */
+class TableParameter : public Parameter
+{
+public:
+	explicit TableParameter (const ParamDef& def)
+	: Parameter (USTRING (def.title), def.id, USTRING (""), def.defaultNormalized (),
+	             def.stepCount,
+	             ParameterInfo::kCanAutomate | (def.names != nullptr ? ParameterInfo::kIsList : 0))
+	, mDef (def)
+	{
+	}
+
+	void toString (ParamValue valueNormalized, String128 string) const SMTG_OVERRIDE
+	{
+		char text[64];
+		formatValue (mDef, valueNormalized, text, sizeof text);
+
+		const bool isWord = (mDef.names != nullptr)
+		                    || (mDef.offText != nullptr && std::strcmp (text, mDef.offText) == 0);
+		if (! isWord && mDef.units[0] != '\0')
+		{
+			const std::size_t len = std::strlen (text);
+			std::snprintf (text + len, sizeof text - len, " %s", mDef.units);
+		}
+		UString (string, 128).fromAscii (text);
+	}
+
+	bool fromString (const TChar* string, ParamValue& valueNormalized) const SMTG_OVERRIDE
+	{
+		char text[128];
+		UString (const_cast<TChar*> (string), 128).toAscii (text, sizeof text);
+		return parseValue (mDef, text, valueNormalized);
+	}
+
+	ParamValue toPlain (ParamValue valueNormalized) const SMTG_OVERRIDE
+	{
+		return mDef.toPlain (valueNormalized);
+	}
+
+	ParamValue toNormalized (ParamValue plainValue) const SMTG_OVERRIDE
+	{
+		return mDef.toNormalized (plainValue);
+	}
+
+private:
+	const ParamDef& mDef;
+};
+
+} // namespace
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Controller::initialize (FUnknown* context)
+{
+	const tresult result = EditControllerEx1::initialize (context);
+	if (result != kResultOk)
+		return result;
+
+	for (ParamID id = 0; id < kNumParams; ++id)
+		parameters.addParameter (new TableParameter (kParams[id]));
+
+	parameters.addParameter (STR16 ("Bypass"), STR16 (""), 1, 0.0,
+	                         ParameterInfo::kCanAutomate | ParameterInfo::kIsBypass, kBypass);
+
+	// The factory presets. The root unit names the program list, and the
+	// program-change parameter lives in the root unit: that pairing is
+	// what Steinberg's AU wrapper looks for when it builds the AU's
+	// factory preset list (auwrapper.mm, Initialize).
+	//
+	// ProgramList::getParameter() is NOT used: it builds its parameter
+	// with null units, the crash described above.
+	UString128 rootName ("Root");
+	addUnit (new Unit (rootName, kRootUnitId, kNoParentUnitId, kPresetListId));
+
+	UString128 listName ("Factory Presets");
+	auto* list = new ProgramList (listName, kPresetListId, kRootUnitId);
+	auto* selector = new StringListParameter (STR16 ("Preset"), kProgram, STR16 (""),
+	                                          ParameterInfo::kCanAutomate | ParameterInfo::kIsList
+	                                              | ParameterInfo::kIsProgramChange,
+	                                          kRootUnitId);
+	for (int i = 0; i < factoryPresetCount (); ++i)
+	{
+		UString128 name (factoryPresetName (i));
+		list->addProgram (name);
+		selector->appendString (name);
+	}
+	addProgramList (list);
+	// The strings exist before this: a StringListParameter takes its step
+	// count from how many it holds.
+	selector->setNormalized (0.0);
+	parameters.addParameter (selector);
+
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+void Controller::showPreset (int index)
+{
+	double values[kNumParams];
+	if (! factoryPresetValues (index, values))
+		return;
+	for (ParamID id = 0; id < kNumParams; ++id)
+		EditControllerEx1::setParamNormalized (id, values[id]);
+	if (componentHandler != nullptr)
+		componentHandler->restartComponent (kParamValuesChanged);
+}
+
+//------------------------------------------------------------------------
+// The host (or the AU wrapper's NewFactoryPresetSet) choosing a preset.
+// The processor receives the same program change and applies the preset
+// to the sound; this only brings the displayed values along.
+//------------------------------------------------------------------------
+tresult PLUGIN_API Controller::setParamNormalized (ParamID tag, ParamValue value)
+{
+	const tresult result = EditControllerEx1::setParamNormalized (tag, value);
+	if (tag == kProgram && ! mRestoring && result == kResultOk)
+		showPreset (presetIndexFromNormalized (value));
+	return result;
+}
+
+//------------------------------------------------------------------------
+// The processor's state, read with exactly the processor's layout. A
+// short stream leaves what it does not mention at the default.
+//------------------------------------------------------------------------
+tresult PLUGIN_API Controller::setComponentState (IBStream* state)
+{
+	if (state == nullptr)
+		return kResultFalse;
+
+	IBStreamer streamer (state, kLittleEndian);
+	int32 version = 0, count = 0;
+	if (! streamer.readInt32 (version) || version < 1 || version > kStateVersion)
+		return kResultFalse;
+	if (! streamer.readInt32 (count) || count < 0 || count > static_cast<int32> (kNumParams))
+		return kResultFalse;
+
+	double values[kNumParams];
+	for (ParamID id = 0; id < kNumParams; ++id)
+		values[id] = kParams[id].defaultNormalized ();
+	for (int32 i = 0; i < count; ++i)
+	{
+		double v = 0.0;
+		if (! streamer.readDouble (v))
+			return kResultFalse;
+		if (std::isfinite (v))
+			values[i] = std::min (1.0, std::max (0.0, v));
+	}
+	int32 bypass = 0, program = 0;
+	if (! streamer.readInt32 (bypass))
+		bypass = 0;
+	if (! streamer.readInt32 (program))
+		program = 0;
+
+	mRestoring = true;
+	for (ParamID id = 0; id < kNumParams; ++id)
+		EditControllerEx1::setParamNormalized (id, values[id]);
+	EditControllerEx1::setParamNormalized (kBypass, bypass ? 1.0 : 0.0);
+	// The preset NAME comes back, its values do not - the project's own
+	// values above are what the user had, tweaks and all.
+	EditControllerEx1::setParamNormalized (kProgram, presetNormalizedFromIndex (program));
+	mRestoring = false;
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+} // namespace VocalProcessor

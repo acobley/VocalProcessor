@@ -1,0 +1,297 @@
+# VocalProcessor: engineering notes
+
+A new plug-in, not a port: there was no DXi. It was scaffolded from
+`vst3-port-template` (the `blank-vst3-plugin` recipe) and built to the
+design sketch "Vocal Processor Chain"
+(https://claude.ai/artifact/15SP4PpGHZM3TWjGhRyQVq). This file records what
+was decided, what was measured, and what was deliberately left out.
+
+---
+
+## 1. Decisions
+
+| Question | Answer | Why |
+|---|---|---|
+| Effect or instrument | **Effect**, `aufx`, `PlugType::kFxDistortion` | It processes its input; no event bus |
+| Bus layout | **Stereo in, stereo out only** | The design's suggestion. `setBusArrangements` accepts exactly that, and `au-info.plist` lists exactly `2/2` - the template's extra `1/1` was removed so auval and the VST3 agree |
+| Name and codes | `VocalProcessor`, manufacturer `AECo`, subtype **`VoPr`** | `AECo` is shared by all the AE Cobley plug-ins; the subtype is new. Checked against every `au-info.plist` under `~/DXi-DEv`: SpyB, SDub, FTrn, VcFl, WVnl, SmDr, FDrm, MLud, Prj6, SiSy are taken, VoPr is not |
+| Editor | **Later** | The template's order: a validating plug-in first, the DSP tested block by block, then the panel. Hosts show their generic parameter panel meanwhile |
+| Folder | `~/DXi-DEv/VocalProcessor` | As asked, rather than the usual `<Name>-VSTi` |
+
+## 2. Permanent identity
+
+Never change any of these after a build ships - hosts store them in
+projects.
+
+| What | Value | Where |
+|---|---|---|
+| Processor UID | `34307FD1 3E266E97 D52ADBE2 433BE457` | `source/VocalProcessorIDs.h` |
+| Controller UID | `339A509B 5E40BA8F C11FC826 C4B99CA0` | same |
+| AU | `aufx VoPr AECo`, name `AE Cobley: VocalProcessor` | `resource/au-info.plist` |
+| Bundle ids | `audio.vocalprocessor.vst3`, `audio.vocalprocessor.audiounit` | `CMakeLists.txt` |
+| VST3 vendor | `AE Cobley` (no full stops - REAPER cuts an AU name at one) | `version.h`, `CMakeLists.txt` |
+| Parameter ids | 0-72, plus `kBypass` 1000 and `kProgram` 1001 | `source/VocalProcessorParams.h` - **append, never insert** |
+| Preset list id | 1 | `VocalProcessorIDs.h` |
+
+## 3. Structure
+
+| File | Holds | SDK? |
+|---|---|---|
+| `VocalProcessorParams.*` | the table: three ranges per parameter, tapers, display and parsing | no |
+| `VocalProcessorDsp.*` | the chain | no |
+| `DspBlocks.h` | biquad, one-pole, delay line, smoother, random, SpyBand's envelope follower and `clean`/`bounded` | no |
+| `VoiceDetector.*` | talk gate; SpyBand's voiced/unvoiced detector | no |
+| `SpeechVocoder.*` | LPC vocoder and the SpyBand-style filter-bank "robot" | no |
+| `VocalProcessorPresets.*` | the 15 factory presets | no |
+| `DenormalGuard.h` | SpyBand's flush-to-zero guard, namespace renamed | no |
+| `VocalProcessorProcessor.*`, `Controller.*`, `Entry.cpp`, `IDs.h`, `version.h` | VST3 plumbing | yes |
+
+**Why the DSP is SDK-free.** It builds with plain `c++ -std=c++17`, so
+`tests/DspTests.cpp` tests the actual sound code before anything is built,
+and because VST3 splits processor from controller, anything both need -
+the parameter mappings, the preset table - lives in one SDK-free place
+both call. The processor applies a factory preset to the sound and the
+controller applies the same preset to the displayed values, from the
+same table, so they cannot disagree.
+
+### The three ranges
+
+Normalised (host), plain (what the user sees), internal (what the DSP is
+handed). Internal equals plain everywhere **except percentages**, which
+reach the DSP as fractions: 0..100 % becomes 0..1 and -100..+100 % becomes
+-1..+1. Frequencies and times use a **log taper**, so the controller does
+not use the SDK's `RangeParameter` (which assumes a straight line); it uses
+`TableParameter`, which asks the table for `toPlain`, `toNormalized`, the
+display text and the parsing. Units go into the value text ("300 Hz"),
+with an empty units field, so an off low cut reads "Off" and not "Off Hz".
+
+## 4. What reuses SpyBand (read only; nothing in SpyBand-VSTi was modified)
+
+- **NaN and denormal guards**: `clean()` and `bounded()` on every piece of
+  recursive state, `finiteOr0()` on the audio itself (input non-finite
+  values become silence), and `ScopedFlushDenormals` around `process()`.
+  `clean()` is deliberately *not* used on the audio path because it zeroes
+  values below 1e-30, which would break the bit-identical pass-through.
+- **Envelope follower**: `CSpyBand::setEnvChar` / `envFollow`, as
+  `EnvelopeFollower`. Used by the leveller, drive sag, talk gate, vocoder
+  bands and voiced detector.
+- **Voiced/unvoiced detector**: 600 Hz low pass and 5800 Hz high pass, two
+  cascaded each with SpyBand's one-octave alpha, its followers at
+  SpyBand's default 13.5 ms / 6 ms, sensitivity 0.2, and SpyBand's
+  debounce (3 ms to unvoiced, 6 ms to voiced). It picks the vocoder's
+  excitation: pulses or noise.
+- **Filter bank**: SpyBand's constant 0 dB-peak cookbook bandpass, two per
+  band (its "Medium" slope), became the vocoder's second mode, **Robot**:
+  a channel vocoder with the voice as modulator and a PolyBLEP sawtooth at
+  Robot Pitch (noise while unvoiced) as carrier.
+
+## 5. The chain, as built
+
+The design's twelve blocks in the design's order, each **skipped** (not
+merely set to unity) at its neutral value, so the default patch is a
+pass-through to the bit. Control rate is 32 samples: smoothers (20 ms) and
+filter coefficients update there; gains (input, trim, mix, width) ramp per
+sample between control steps.
+
+Choices the design left open, and what was chosen:
+
+- **Pre-filter slopes** are Butterworth cascades (6 = one first-order
+  section, 12/24/48 = 1/2/4 biquads); Corner Resonance multiplies the Q of
+  the highest-Q section by up to 6. Changing a slope resets that filter.
+- **Leveller** is linked, feed-forward, 6 dB soft knee, with **automatic
+  make-up that brings a -12 dBFS input back to -12 dBFS**. Without it the
+  AGC presets (-30 dB threshold, 8:1) lose 15 dB. What is below the
+  threshold therefore rises, which is how broadcast AGC sounds.
+- **Drive** has **full make-up** (-Drive dB after the shaper): a small
+  signal passes at unity, so Drive changes the character and not the
+  level of quiet passages. A 10 Hz DC blocker follows the shaper (bias and
+  Rectify make DC). Sag: an envelope (5 ms / 150 ms) on the drive's input
+  adds up to 3x the drive gain and +0.3 of bias, and pulls the output down
+  by up to 1/2.5. Tilt: an 800 Hz split, up to 12 dB of bass or treble
+  before the shaper, the inverse after. Drive, Sag and Tilt do nothing
+  while Drive is 0 dB and Bias 0 %.
+- **Modulator**: AM gain is `1 - depth(1 - c)/2`, ring is
+  `(1 - depth) + depth c`, morphed by AM-Ring. The frequency shifter is a
+  Niemitalo 90-degree allpass pair.
+- **Codec**: order is vocoder, anti-alias filter, sample and hold,
+  companding and quantising, reconstruction filter. Anti-alias moves both
+  4th-order filters from 0.45 x the codec rate (100 %) up to 0.49 x the
+  host rate (0 %, which lets the aliasing through). Companding is mu-law
+  with mu from 0 to 255.
+- **Transmission**: fade is a smooth random level, gain `1 - depth x u`.
+  Fade selectivity adds two peaking cuts (up to -30 and -20 dB, Q 2.5) that
+  drift from 300 Hz to 4.8 kHz on their own random at the fade rate, and
+  dig deeper as the fade deepens. Dropouts are Poisson with 2 ms ramps;
+  fill is silence, noise (-20 dBFS white, so FM "picket fencing") or hold
+  (loops the last 20 ms). Wobble is a modulated delay,
+  `A(1 - cos wt)` with `A = depth / (2 pi rate)`, so it is exactly zero at
+  rest.
+- **Noise**: added after transmission, before the speaker. Noise Follow
+  (+ rides with the voice, - fills the gaps) applies to hiss, crackle, hum
+  and whistle, not to the beep or the squelch tail. The talk gate opens at
+  -42 dBFS and closes 220 ms after the input falls below -48 dBFS, on the
+  **dry** input, so Input Gain does not move it. On close: the beep (150
+  ms) then the squelch tail. "Start and end" plays the beep at the pitch on
+  open and at 2475/2525 of it on close, which is Quindar's spacing.
+  Whistle keying is a random morse generator at a 70 ms dit.
+- **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
+  with Box; box colour a peak at `5000 / size` Hz, up to +9 dB; top end a
+  low pass at `9000 (10 / size)^0.4` Hz. Modes add two peaks at
+  `9000 / size^0.6` Hz and 1.83 times that, up to +10 and +7 dB, sharper as
+  the control rises. Horn is a damped comb whose length is the round trip
+  of the horn at 343 m/s, normalised by `sqrt(1 - fb^2)`. Rattle is noise
+  riding on whatever exceeds 0.2 of full scale, high-passed at 1.5 kHz.
+- **Post-filter** is fixed at 12 dB/oct.
+- **Space**: echo up to 800 ms with a 4 kHz damped feedback; Room is a
+  Schroeder room (four combs 11.7-17.4 ms, two allpasses), the right
+  channel's delays stretched 3.7 %.
+- **Output**: width (mid/side), then mix against the **clean dry input**,
+  then trim. Bypass crossfades over 10 ms.
+
+### The vocoder
+
+Both modes run at an internal rate near 11 kHz (44.1 and 48 kHz decimate
+by 4, 96 kHz by 9), behind 4th-order Butterworth filters at 0.42 of that
+rate. Neither adds latency: the frame that shapes the output is always the
+one just finished.
+
+LPC: every Frame (10-40 ms) a Hann-windowed autocorrelation (2 frames
+long, at least 256 samples), white-noise correction 1.0001 and a 60 Hz lag
+window, Levinson-Durbin to Order poles, reflection coefficients quantised
+to 31 levels in the arcsine domain and capped at 0.985, gain from the
+residual's RMS, pitch from the centre-clipped residual's autocorrelation
+(60-400 Hz, voiced when the peak exceeds 0.25 and SpyBand's detector
+agrees). Synthesis is a lattice, so the frame-to-frame coefficient steps -
+the "watery" artefact - cannot make it unstable.
+
+Robot: Order is the number of bands (4-20, log-spaced 150 Hz to 4.5 kHz),
+Frame is the band envelopes' release, Robot Pitch the carrier. Its output
+is level-matched to the voice by two slow followers.
+
+## 6. Additions beyond the design's 0-70
+
+Appended, per the rules: **71 Vocoder Mode** (LPC / Robot) and **72 Robot
+Pitch** (40-400 Hz, 100 default), for the SpyBand filter-bank mode.
+
+## 7. Factory presets
+
+Fifteen, as a VST3 program list behind `kProgram` (1001). Steinberg's AU
+wrapper turns that into AU factory presets. Each preset is the design
+card's values, plus the emulation check's fixes:
+
+| Preset | Additions used |
+|---|---|
+| Clean | (everything neutral) |
+| Telephone Line | drive sag 25 % |
+| Mobile Phone | LPC vocoder 35 %, dropouts filled with hold |
+| Loud Hailer | drive sag 40 %, speaker modes 60 % |
+| AM Radio | fade selectivity 50 % |
+| Ham Radio | fade selectivity 70 %, whistle keying 70 % |
+| Police Radio (FM) | dropout fill noise (picket fencing) |
+| Police Radio (Digital) | **new**: LPC vocoder 100 %, hold dropouts, key-up beep, no squelch tail |
+| Old TV | speaker modes 50 % |
+| Old Radio | drive sag 50 %, tilt -40 (bass breaks up first) |
+| Mission Control, Gramophone 78, Ring-Mod Robot, Drive-Thru Intercom | as the cards |
+| Channel Vocoder Robot | **new**: the Robot mode, 16 bands at 90 Hz |
+
+**THE AU PRESET INDEX TRAP.** The wrapper's `NewFactoryPresetSet` sends the
+program parameter as `index / count`, not the VST3 `index / (count - 1)`.
+Decoding with `round(v * (count - 1))` picks the preset *below* the one
+chosen near the top of an AU host's menu. `presetIndexFromNormalized`
+decodes both conventions (`floor(v * count + 1e-4)`, clamped), and
+`tools/au-preset-check.cpp` proves it end to end.
+
+**ProgramList::getParameter() is not used**: it builds its parameter with
+null units, the null-string crash the template warns of. The controller
+makes its own `StringListParameter`.
+
+### Output level
+
+Measured by `DspTests` on a synthetic voice (120 Hz glottal pulses through
+changing formants, an "s" every third syllable, then a second of silence):
+peak -12.0 dBFS, RMS -30.1 dBFS. **The default patch comes out at exactly
+-12.00 dBFS peak - unity, and bit-identical.** Each preset's Output Trim
+was then set so its RMS lands within 0.3 dB of the input's:
+
+| Preset | Trim | Peak out | RMS vs in |
+|---|---:|---:|---:|
+| Clean | 0 | -12.0 | 0.0 |
+| Telephone Line | -7.5 | -15.4 | -0.2 |
+| Mobile Phone | -5.5 | -14.6 | -0.2 |
+| Loud Hailer | -1 | -16.1 | -0.1 |
+| AM Radio | -6 | -18.2 | 0.0 |
+| Ham Radio | 0 | -16.9 | -0.2 |
+| Police Radio (FM) | -6 | -17.8 | 0.0 |
+| Police Radio (Digital) | -7.5 | -11.8 | -0.2 |
+| Old TV | -4.5 | -16.2 | +0.1 |
+| Old Radio | 0 | -17.5 | +0.3 |
+| Mission Control | -11 | -16.8 | -0.2 |
+| Gramophone 78 | 0 | -15.8 | +0.2 |
+| Ring-Mod Robot | +4.5 | -11.6 | 0.0 |
+| Drive-Thru Intercom | -6 | -17.6 | +0.2 |
+| Channel Vocoder Robot | +2 | -15.3 | -0.1 |
+
+Re-run the tests and update the trims if any block's gain changes. The
+trims scale the noise layer too, so a preset's hiss sits that much below
+the card's figure.
+
+## 8. Deliberately left out
+
+- **No `processContextRequirements`.** Nothing is tempo-synced. If an LFO
+  ever is, add `processContextRequirements.needTempo ()` in the processor's
+  constructor (the comment marks the place) - otherwise the tempo reads
+  120 in every host and the validator just prints "- None".
+- **No processor/controller messages.** None are needed yet. A message sent
+  from `process()` is discarded by the host's connection proxy; the note in
+  `VocalProcessorIDs.h` says what to do instead.
+- **No editor.** When one is added: in `editorDestroyed`, `dynamic_cast`
+  returns null inside `~EditorView()`, so compare upcast pointers.
+- **No oversampling.** Hard, Fold and Rectify drive alias at high drive.
+  For a lo-fi effect it is mostly part of the sound; 2x oversampling round
+  the shaper is the fix if it is not.
+- From the design's own list: no megaphone feedback howl, no station-bleed
+  sidechain, no speaker impulse-response loader.
+- The talk gate's thresholds are fixed, not parameters.
+
+Known small faults: moving Freq Shift through exactly 0 Hz switches the
+shifter out, which can tick. The LPC vocoder runs about 5 dB quiet at
+96 kHz (-1 to -2 dB at 44.1/48).
+
+## 9. Verification, as run on Andy's Mac (26 Nov 2026, Xcode 27.2)
+
+```sh
+tests/run-tests.sh                       # 2064 checks, 0 failures
+./setup-xcode.sh --no-open
+cmake --build build --config Release     # BUILD SUCCEEDED; Steinberg validator 47 passed, 0 failed
+auval -v aufx VoPr AECo                  # AU VALIDATION SUCCEEDED
+c++ -std=c++17 tools/au-preset-check.cpp -framework AudioToolbox \
+    -framework CoreFoundation -o /tmp/au-preset-check && /tmp/au-preset-check   # OK, all 15
+```
+
+auval's two warnings (Tail Time not supported; "implements
+MusicDeviceMIDIEvent but is of type aufx") come from Steinberg's wrapper:
+SpyBand gets the same two.
+
+The test suite covers: the parameter table at both ends and the middle of
+each taper; the default patch bit-identical at 44.1, 48 and 96 kHz and on
+the voice; a **negative control** (half gain must fail the identity check,
+and measures -6.02 dB); each of 30 block settings switched on alone must
+change the sound, stay finite, and return to bit-identical once put back
+to neutral; the 48 dB trim jump never steps more than 0.68 % per sample;
+zero frames, null buffers, and NaN / infinite input; Levinson-Durbin on a
+known AR(2); the vocoder's voicing, pitch (105-135 Hz on a 120 Hz voice)
+and level at three rates; the squelch tail and beep after the voice ends;
+every preset in range, both preset-index conventions, and every preset
+finite and unclipped at 22.05, 48 and 96 kHz.
+
+## 10. The SDK
+
+In-tree, under `external/` (git-ignored), so the project stands on its
+own. Rather than clone ~250 MB again, the two checkouts were **copied**
+from SpyBand-VSTi's `external/`; they are the template's pins exactly:
+VST3 SDK `v3.8.1_build_84`, AudioUnitSDK `AudioUnitSDK-1.1.0`. Delete
+`external/` and the first configure clones them fresh.
+
+The build links `VocalProcessor.vst3` into `~/Library/Audio/Plug-Ins/VST3`
+and copies `VocalProcessor.component` into
+`~/Library/Audio/Plug-Ins/Components`, as the template does.

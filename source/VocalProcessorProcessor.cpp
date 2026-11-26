@@ -1,0 +1,329 @@
+//------------------------------------------------------------------------
+// VocalProcessor - audio processor implementation
+//------------------------------------------------------------------------
+
+#include "VocalProcessorProcessor.h"
+#include "DenormalGuard.h"
+#include "VocalProcessorIDs.h"
+#include "VocalProcessorPresets.h"
+
+#include "base/source/fstreamer.h"
+#include "pluginterfaces/vst/ivstparameterchanges.h"
+
+#include <algorithm>
+#include <cstring>
+
+using namespace Steinberg;
+using namespace Steinberg::Vst;
+
+namespace VocalProcessor {
+
+namespace {
+
+//------------------------------------------------------------------------
+// THE STATE STREAM, little-endian. The controller's setComponentState
+// reads exactly this layout - change one, change both.
+//
+//   int32  version (1)
+//   int32  count of values that follow (kNumParams when written)
+//   double value[count]     normalised, in ParamID order
+//   int32  bypass (0 or 1)
+//   int32  factory preset index last chosen (display only)
+//
+// A SHORT STREAM - one written by an older build with fewer parameters -
+// leaves everything it does not mention at its DEFAULT. Not doing that is
+// how loading an old project after a new one inherits the new one's
+// settings. Ids are append-only, so an old stream's values are still the
+// right parameters.
+//------------------------------------------------------------------------
+constexpr int32 kStateVersion = 1;
+
+} // namespace
+
+//------------------------------------------------------------------------
+Processor::Processor ()
+{
+	setControllerClass (kControllerUID);
+
+	// NO processContextRequirements.
+	//
+	// Since VST3 3.7 the ProcessContext is opt-in and the default is no
+	// flags. Nothing in this chain is tempo-synced, so nothing is asked
+	// for. If an LFO is ever synced to the host, add
+	//     processContextRequirements.needTempo ();
+	// here - without it the tempo silently reads 120 in every host, and
+	// the validator prints "- None" rather than complaining.
+
+	for (ParamID id = 0; id < kNumParams; ++id)
+		mParams[id] = kParams[id].defaultNormalized ();
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::initialize (FUnknown* context)
+{
+	const tresult result = AudioEffect::initialize (context);
+	if (result != kResultOk)
+		return result;
+
+	addAudioInput (STR16 ("Stereo In"), SpeakerArr::kStereo);
+	addAudioOutput (STR16 ("Stereo Out"), SpeakerArr::kStereo);
+	// No event input: this is an effect.
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::setActive (TBool state)
+{
+	if (state)
+	{
+		pushAllToDsp ();
+		mDsp.reset ();
+	}
+	return AudioEffect::setActive (state);
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::setupProcessing (ProcessSetup& setup)
+{
+	mSampleRate = setup.sampleRate;
+	mDsp.setSampleRate (mSampleRate);   // allocates; never on the audio thread
+
+	const std::size_t frames = static_cast<std::size_t> (std::max<int32> (setup.maxSamplesPerBlock, 1));
+	for (int c = 0; c < 2; ++c)
+	{
+		mScratchIn[c].assign (frames, 0.0f);
+		mScratchOut[c].assign (frames, 0.0f);
+	}
+	return AudioEffect::setupProcessing (setup);
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::canProcessSampleSize (int32 symbolicSampleSize)
+{
+	return (symbolicSampleSize == kSample32 || symbolicSampleSize == kSample64) ? kResultTrue : kResultFalse;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::setBusArrangements (SpeakerArrangement* inputs, int32 numIns,
+                                                  SpeakerArrangement* outputs, int32 numOuts)
+{
+	// Stereo in, stereo out, and nothing else. This must match the one
+	// SupportedNumChannels entry in resource/au-info.plist, or auval and
+	// the AU will disagree with the VST3.
+	if (numIns == 1 && numOuts == 1 && inputs[0] == SpeakerArr::kStereo && outputs[0] == SpeakerArr::kStereo)
+		return AudioEffect::setBusArrangements (inputs, numIns, outputs, numOuts);
+	return kResultFalse;
+}
+
+//------------------------------------------------------------------------
+uint32 PLUGIN_API Processor::getTailSamples ()
+{
+	return static_cast<uint32> (mSampleRate * mDsp.tailSeconds ());
+}
+
+//------------------------------------------------------------------------
+void Processor::pushAllToDsp ()
+{
+	for (ParamID id = 0; id < kNumParams; ++id)
+		mDsp.setNormalized (id, mParams[id]);
+	mDsp.setBypass (mBypass);
+}
+
+//------------------------------------------------------------------------
+// A factory preset, applied here as well as in the controller: the
+// controller only updates what the host displays (it calls no performEdit
+// for the other parameters), so the processor must make the sound itself
+// from the same table.
+//------------------------------------------------------------------------
+void Processor::applyPreset (int index)
+{
+	double values[kNumParams];
+	if (! factoryPresetValues (index, values))
+		return;
+	mProgram = index;
+	for (ParamID id = 0; id < kNumParams; ++id)
+	{
+		mParams[id] = values[id];
+		mDsp.setNormalized (id, values[id]);
+	}
+}
+
+//------------------------------------------------------------------------
+// The value at the END of each block's queue is the target, and the DSP
+// glides to it at control rate. A preset change is applied FIRST, so a
+// parameter moved in the same block lands on top of the preset rather
+// than under it.
+//------------------------------------------------------------------------
+void Processor::applyParameterChanges (IParameterChanges* changes)
+{
+	if (changes == nullptr)
+		return;
+
+	const int32 count = changes->getParameterCount ();
+	for (int pass = 0; pass < 2; ++pass)
+	{
+		for (int32 i = 0; i < count; ++i)
+		{
+			IParamValueQueue* queue = changes->getParameterData (i);
+			if (queue == nullptr)
+				continue;
+			const int32 points = queue->getPointCount ();
+			if (points <= 0)
+				continue;
+
+			int32 offset = 0;
+			ParamValue value = 0.0;
+			if (queue->getPoint (points - 1, offset, value) != kResultTrue)
+				continue;
+
+			const ParamID id = queue->getParameterId ();
+			if (pass == 0)
+			{
+				if (id == kProgram)
+					applyPreset (presetIndexFromNormalized (value));
+				continue;
+			}
+
+			// RANGE-CHECK: kBypass is 1000 and kProgram 1001, both far
+			// past the end of the table.
+			if (id == kBypass)
+			{
+				mBypass = value >= 0.5;
+				mDsp.setBypass (mBypass);
+			}
+			else if (id < kNumParams)
+			{
+				mParams[id] = value;
+				mDsp.setNormalized (id, value);
+			}
+		}
+	}
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::process (ProcessData& data)
+{
+	// Flush-to-zero for this call only; the host's FPU mode comes back on
+	// return.
+	ScopedFlushDenormals noDenormals;
+
+	applyParameterChanges (data.inputParameterChanges);
+
+	// numSamples == 0 is a parameter-only block (a "flush"); there is
+	// nothing more to do.
+	if (data.numSamples <= 0 || data.numOutputs <= 0 || data.outputs == nullptr)
+		return kResultOk;
+
+	const int32 frames = data.numSamples;
+	AudioBusBuffers& outBus = data.outputs[0];
+	const int32 outChannels = std::min<int32> (outBus.numChannels, 2);
+	const int32 inChannels =
+		(data.numInputs > 0 && data.inputs != nullptr) ? std::min<int32> (data.inputs[0].numChannels, 2) : 0;
+	if (outChannels <= 0)
+		return kResultOk;
+
+	if (data.symbolicSampleSize == kSample32)
+	{
+		const float* in[2] = { nullptr, nullptr };
+		for (int32 c = 0; c < inChannels; ++c)
+			in[c] = data.inputs[0].channelBuffers32[c];
+		float* out[2] = { nullptr, nullptr };
+		for (int32 c = 0; c < outChannels; ++c)
+			out[c] = outBus.channelBuffers32[c];
+		mDsp.process (inChannels > 0 ? in : nullptr, inChannels, out, outChannels, frames);
+	}
+	else
+	{
+		const std::size_t need = static_cast<std::size_t> (frames);
+		const float* in[2] = { nullptr, nullptr };
+		float* out[2] = { nullptr, nullptr };
+		for (int c = 0; c < 2; ++c)
+		{
+			// Only if a host breaks its own maxSamplesPerBlock promise.
+			if (mScratchIn[c].size () < need)
+				mScratchIn[c].resize (need);
+			if (mScratchOut[c].size () < need)
+				mScratchOut[c].resize (need);
+		}
+		for (int32 c = 0; c < inChannels; ++c)
+		{
+			const double* src = data.inputs[0].channelBuffers64[c];
+			for (int32 f = 0; f < frames; ++f)
+				mScratchIn[c][static_cast<std::size_t> (f)] = static_cast<float> (src[f]);
+			in[c] = mScratchIn[c].data ();
+		}
+		for (int32 c = 0; c < outChannels; ++c)
+			out[c] = mScratchOut[c].data ();
+
+		mDsp.process (inChannels > 0 ? in : nullptr, inChannels, out, outChannels, frames);
+
+		for (int32 c = 0; c < outChannels; ++c)
+		{
+			double* dst = outBus.channelBuffers64[c];
+			for (int32 f = 0; f < frames; ++f)
+				dst[f] = mScratchOut[c][static_cast<std::size_t> (f)];
+		}
+	}
+
+	// The noise layer makes sound from silence, so never claim silence.
+	outBus.silenceFlags = 0;
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::setState (IBStream* state)
+{
+	if (state == nullptr)
+		return kResultFalse;
+
+	IBStreamer streamer (state, kLittleEndian);
+
+	int32 version = 0, count = 0;
+	if (! streamer.readInt32 (version) || version < 1 || version > kStateVersion)
+		return kResultFalse;
+	if (! streamer.readInt32 (count) || count < 0 || count > static_cast<int32> (kNumParams))
+		return kResultFalse;
+
+	// Defaults first, so a short stream cannot inherit what came before.
+	double values[kNumParams];
+	for (ParamID id = 0; id < kNumParams; ++id)
+		values[id] = kParams[id].defaultNormalized ();
+	for (int32 i = 0; i < count; ++i)
+	{
+		double v = 0.0;
+		if (! streamer.readDouble (v))
+			return kResultFalse;
+		values[i] = std::isfinite (v) ? std::min (1.0, std::max (0.0, v)) : values[i];
+	}
+
+	int32 bypass = 0, program = 0;
+	if (! streamer.readInt32 (bypass))
+		bypass = 0;
+	if (! streamer.readInt32 (program))
+		program = 0;
+
+	std::memcpy (mParams, values, sizeof (mParams));
+	mBypass = bypass != 0;
+	mProgram = std::max (0, std::min (factoryPresetCount () - 1, static_cast<int> (program)));
+	pushAllToDsp ();
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::getState (IBStream* state)
+{
+	if (state == nullptr)
+		return kResultFalse;
+
+	IBStreamer streamer (state, kLittleEndian);
+	streamer.writeInt32 (kStateVersion);
+	streamer.writeInt32 (static_cast<int32> (kNumParams));
+	for (ParamID id = 0; id < kNumParams; ++id)
+		streamer.writeDouble (mParams[id]);
+	streamer.writeInt32 (mBypass ? 1 : 0);
+	streamer.writeInt32 (mProgram);
+	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+} // namespace VocalProcessor
