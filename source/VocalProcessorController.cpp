@@ -3,6 +3,7 @@
 //------------------------------------------------------------------------
 
 #include "VocalProcessorController.h"
+#include "VocalProcessorEditor.h"
 #include "VocalProcessorIDs.h"
 #include "VocalProcessorPresets.h"
 
@@ -126,6 +127,14 @@ tresult PLUGIN_API Controller::initialize (FUnknown* context)
 	parameters.addParameter (selector);
 
 	return kResultOk;
+}
+
+//------------------------------------------------------------------------
+IPlugView* PLUGIN_API Controller::createView (FIDString name)
+{
+	if (name != nullptr && FIDStringsEqual (name, ViewType::kEditor))
+		return new Editor (this);
+	return nullptr;
 }
 
 //------------------------------------------------------------------------

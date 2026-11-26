@@ -33,9 +33,11 @@ public:
 	Steinberg::tresult PLUGIN_API setParamNormalized (Steinberg::Vst::ParamID tag,
 	                                                  Steinberg::Vst::ParamValue value) SMTG_OVERRIDE;
 
-	// No createView: there is no editor yet. If one is added, remember
-	// that in editorDestroyed a dynamic_cast returns null inside
-	// ~EditorView(), so compare upcast pointers rather than casting.
+	/** Never returns null for kEditor: Steinberg's AU wrapper crashes the
+	    HOST when it does (see VocalProcessorEditor.h). If editors are ever
+	    tracked, remember that in editorDestroyed a dynamic_cast returns
+	    null inside ~EditorView(), so compare upcast pointers. */
+	Steinberg::IPlugView* PLUGIN_API createView (Steinberg::FIDString name) SMTG_OVERRIDE;
 
 private:
 	/** Show preset `index` on every parameter, without performEdit - the
