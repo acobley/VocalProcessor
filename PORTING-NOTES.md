@@ -406,7 +406,8 @@ the newest Visual Studio installed); `.github/workflows/build.yml`.
 - `VocalProcessorTests` + `ctest`: the same SDK-free sources as
   `tests/run-tests.sh`, now built by CMake on both platforms
   (`-DPORT_BUILD_TESTS=OFF` to skip).
-- **`-fno-finite-math-only` on the plug-in and the tests (not MSVC).** Found
+- **`-fno-finite-math-only` (Mac) / `/fp:precise` (Windows) on the plug-in
+  and the tests.** Found
   by the new ctest: under the Xcode generator the SDK compiles everything with
   `-ffast-math`, which lets clang fold `std::isfinite()` to true - and a
   hand-written exponent-bits test too (tried; clang recognises the idiom).
@@ -417,6 +418,18 @@ the newest Visual Studio installed); `.github/workflows/build.yml`.
   of fast-math is unchanged. Version bumped to **1.0.1.0** for it (AU 0x00010001,
   so AU hosts drop their cached 1.0.0); notes in
   `installer/release-notes-1.0.1.0.md`.
+- **Windows fast-math too: the codec's anti-alias filters.** The SDK also
+  sets `/fp:fast` on every Windows target. The first Actions run failed
+  "Codec Rate Off -> 8000 clicks +32.4 dB": `Dsp` started `mLast[]` at NaN
+  so `changed()` would design every block on first sight, and under
+  /fp:fast `x != NaN` came out false. A block switched on from Off then
+  never designed its filters, so the codec ran with no anti-alias filters.
+  Reproduced on the Mac by making that comparison false: exactly +32.4 dB.
+  Fixed at the root (`mLast[]` starts at `numeric_limits<double>::lowest()`,
+  which no parameter can equal) and by `/fp:precise` on our targets, the
+  only MSVC switch that restores NaN semantics. Lesson: **no NaN sentinels,
+  and no NaN comparisons outside `std::isfinite` guards** - the SDK's
+  fast-math on both platforms makes them unreliable.
 
 **DSP portability.** Already clean: `kPi` in `DspBlocks.h` (no `M_PI`),
 explicit standard headers, no VLAs or builtins. `DenormalGuard.h` now uses

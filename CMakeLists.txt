@@ -426,14 +426,19 @@ target_compile_features(${PLUGIN_NAME} PUBLIC cxx_std_17)
 # Every NaN guard in the DSP then vanishes. Measured on arm64 at -O3: a NaN
 # input sample came out of the default patch as NaN instead of silence (the
 # x86_64 slice happened to keep it). The rest of fast-math is left alone.
-# Makefile, Ninja and MSVC builds get no fast-math, which is why only the
+# Makefile and Ninja builds on the Mac get no fast-math, which is why only the
 # Xcode build showed it. PORT_FINITE_MATH_FLAGS is applied to the tests too,
 # so ctest checks the code as the plug-in compiles it.
-set(PORT_FINITE_MATH_FLAGS "")
-if(NOT MSVC)
+#
+# MSVC has no finer switch than the whole model: the SDK sets /fp:fast for
+# every target on Windows, and /fp:precise on ours puts NaN semantics back
+# (MSVC warns D9025 that it overrides /fp:fast; that is the point).
+if(MSVC)
+    set(PORT_FINITE_MATH_FLAGS /fp:precise)
+else()
     set(PORT_FINITE_MATH_FLAGS -fno-finite-math-only)
-    target_compile_options(${PLUGIN_NAME} PRIVATE ${PORT_FINITE_MATH_FLAGS})
 endif()
+target_compile_options(${PLUGIN_NAME} PRIVATE ${PORT_FINITE_MATH_FLAGS})
 target_include_directories(${PLUGIN_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
 
 target_link_libraries(${PLUGIN_NAME}
@@ -491,10 +496,9 @@ if(PORT_BUILD_TESTS)
     )
     target_compile_features(${PLUGIN_NAME}Tests PRIVATE cxx_std_17)
     target_include_directories(${PLUGIN_NAME}Tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+    target_compile_options(${PLUGIN_NAME}Tests PRIVATE ${PORT_FINITE_MATH_FLAGS})
     if(MSVC)
         target_compile_options(${PLUGIN_NAME}Tests PRIVATE /utf-8)
-    else()
-        target_compile_options(${PLUGIN_NAME}Tests PRIVATE ${PORT_FINITE_MATH_FLAGS})
     endif()
     add_test(NAME ${PLUGIN_NAME}DspTests COMMAND ${PLUGIN_NAME}Tests)
 endif()
