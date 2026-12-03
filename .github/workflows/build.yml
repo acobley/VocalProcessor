@@ -1,0 +1,47 @@
+# Builds the VST3 on macOS and Windows and runs the SDK-free DSP tests on
+# both. The Windows job uploads the installable VocalProcessor.vst3 folder as
+# an artifact (Actions > the run > Artifacts). Mac releases are still built,
+# signed and notarised on the Mac with installer/ - nothing is signed here.
+name: Build
+
+on:
+  push:
+    branches: [main, WindowsBuild]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The SDK is cloned by CMakeLists.txt into external/vst3sdk on the first
+      # configure; cache it, keyed on the pinned tag.
+      - name: Cache VST3 SDK
+        uses: actions/cache@v4
+        with:
+          path: external/vst3sdk
+          # No restore-keys: a stale SDK from an older pin must never be reused.
+          key: vst3sdk-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Upload Windows plug-in
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VocalProcessor-windows-vst3
+          path: build/VST3/Release/*.vst3
+          if-no-files-found: error

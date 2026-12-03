@@ -373,3 +373,80 @@ cell, and every selector's position names inside the section.
 Verified 26 Nov 2026: `tools/au-view-check` opens the AU view (1396 x
 720) twice with no crash; Steinberg's `editorhost` opened the VST3's view
 at the same size and was still running after four seconds.
+
+## 12. Windows (branch WindowsBuild, 3 Dec 2026)
+
+One codebase, one `main`: the Windows VST3 is built from the same sources,
+UIDs, four-character codes and `PLUGIN_VERSION` as the Mac one, so a project
+saved on either opens with the plug-in on the other. Only the build differs.
+
+**Files.** `.gitattributes` (LF for `*.sh`, CRLF for `*.bat`, so a Windows
+checkout can never commit `setup-xcode.sh` back with CRLF); `setup-vs.bat`
+(configure an x64 Visual Studio build in `build\`; no `-G`, so CMake picks
+the newest Visual Studio installed); `.github/workflows/build.yml`.
+
+**CMake, Windows block** (`if(WIN32)`, before the SDK is added):
+- `SMTG_USE_STATIC_CRT ON` and `CMAKE_MSVC_RUNTIME_LIBRARY` = static (/MT).
+  Without it the plug-in needs the Visual C++ Redistributable, and a PC that
+  lacks it silently fails to load the plug-in. Both are set so CMake's own
+  /MD default never competes with the SDK's /MT.
+- `PORT_PLUGIN_LINK` (drives `SMTG_CREATE_PLUGIN_LINK`): OFF on Windows,
+  where the link into `C:\Program Files\Common Files\VST3` needs admin rights
+  and fails an ordinary build; ON on the Mac as before. Pass
+  `-DPORT_PLUGIN_LINK=OFF` for a throwaway Mac build, or it repoints
+  `~/Library/Audio/Plug-Ins/VST3/VocalProcessor.vst3` at that build.
+- No `/arch:AVX2` or similar anywhere: MSVC's x64 default (SSE2) runs on any
+  64-bit PC, and the test PC may be old.
+- `/utf-8` on our targets; `-ffile-prefix-map` is skipped under MSVC.
+
+**CMake, shared.**
+- `enable_language(OBJC OBJCXX)` on Apple: the SDK enables Objective-C++ only
+  in its own subdirectory, which Xcode tolerates but the Makefile generator
+  (used by CI) does not - "Missing variable is: CMAKE_OBJCXX_COMPILE_OBJECT".
+- `VocalProcessorTests` + `ctest`: the same SDK-free sources as
+  `tests/run-tests.sh`, now built by CMake on both platforms
+  (`-DPORT_BUILD_TESTS=OFF` to skip).
+- **`-fno-finite-math-only` on the plug-in and the tests (not MSVC).** Found
+  by the new ctest: under the Xcode generator the SDK compiles everything with
+  `-ffast-math`, which lets clang fold `std::isfinite()` to true - and a
+  hand-written exponent-bits test too (tried; clang recognises the idiom).
+  On arm64 a NaN input sample came out of the default patch as NaN instead of
+  silence; the x86_64 slice and `tests/run-tests.sh` (no fast-math) passed,
+  which is how it went unnoticed. **Released 1.0.0.0 for the Mac was built
+  without this flag**, so its arm64 NaN guards may be compiled out. The rest
+  of fast-math is unchanged.
+
+**DSP portability.** Already clean: `kPi` in `DspBlocks.h` (no `M_PI`),
+explicit standard headers, no VLAs or builtins. `DenormalGuard.h` now uses
+`_ReadWriteBarrier()` as its compiler barrier under MSVC (no inline asm on
+x64 MSVC), beside the existing `_mm_setcsr` FTZ/DAZ path.
+
+**CI.** `.github/workflows/build.yml` builds Release on `macos-latest` and
+`windows-latest` on every push to `main` and `WindowsBuild` and on pull
+requests, runs `ctest`, and uploads `build/VST3/Release/*.vst3` from Windows
+as the artifact **VocalProcessor-windows-vst3**. The SDK clone is cached,
+keyed on `CMakeLists.txt` (which pins the tag). The repo is public, so
+Actions minutes are free. Nothing is signed in CI; Mac releases stay with
+`installer/`.
+
+**Installing on the PC.** Actions > the run > Artifacts >
+VocalProcessor-windows-vst3 (a zip, kept 90 days). If Windows blocked it,
+right-click the zip > Properties > Unblock. Unzip and copy the whole
+`VocalProcessor.vst3` **folder** to `C:\Program Files\Common Files\VST3`
+(the DLL is inside at `Contents\x86_64-win\VocalProcessor.vst3`), then
+rescan in the DAW. Needs 64-bit Windows 10 or 11.
+
+**Verified on the Mac, 3 Dec 2026 (Xcode 27.2, CMake 4.4.3):**
+
+```sh
+./setup-xcode.sh --no-open && cmake --build build --config Release
+                                       # BUILD SUCCEEDED, universal; validator 47 passed
+ctest --test-dir build -C Release      # 100% passed (arm64; x86_64 slice 5228 checks, 0 failures)
+auval -v aufx VoPr AECo                # AU VALIDATION SUCCEEDED
+cmake -S . -B /tmp/bmake -DCMAKE_BUILD_TYPE=Release -DPORT_PLUGIN_LINK=OFF \
+  && cmake --build /tmp/bmake && ctest --test-dir /tmp/bmake   # as CI: validator 47 passed, tests pass
+tests/run-tests.sh                     # 5228 checks, 0 failures
+```
+
+MSVC itself cannot run on the Mac: the first real Windows compile is the
+GitHub Actions run.
