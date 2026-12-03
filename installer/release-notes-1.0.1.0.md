@@ -66,7 +66,7 @@ sudo rm -rf /Library/Audio/Plug-Ins/Components/VocalProcessor.component
 ## Checksum
 
 ```
-SHA-256: <paste from: shasum -a 256 VocalProcessor-1.0.1.0.pkg>
+SHA-256: 5c5808e19291927412e7290668011ee39d187e78b8b66c0a49712fa2f4126ca7
 ```
 
 ---
