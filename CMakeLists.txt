@@ -64,7 +64,7 @@ endif()
 # loses it.
 #-----------------------------------------------------------------------------
 set(PLUGIN_NAME         "VocalProcessor")
-set(PLUGIN_VERSION      "1.0.0.0")
+set(PLUGIN_VERSION      "1.0.1.0")
 set(PLUGIN_DESCRIPTION  "VocalProcessor - telephone, radio, loud hailer and other voice-through-a-device effects")
 set(PLUGIN_COMPANY      "AE Cobley")   # no full stops; the same as the AU name's maker - see au-info.plist
 set(PLUGIN_BUNDLE_ID    "audio.vocalprocessor.vst3")

@@ -414,7 +414,9 @@ the newest Visual Studio installed); `.github/workflows/build.yml`.
   silence; the x86_64 slice and `tests/run-tests.sh` (no fast-math) passed,
   which is how it went unnoticed. **Released 1.0.0.0 for the Mac was built
   without this flag**, so its arm64 NaN guards may be compiled out. The rest
-  of fast-math is unchanged.
+  of fast-math is unchanged. Version bumped to **1.0.1.0** for it (AU 0x00010001,
+  so AU hosts drop their cached 1.0.0); notes in
+  `installer/release-notes-1.0.1.0.md`.
 
 **DSP portability.** Already clean: `kPi` in `DspBlocks.h` (no `M_PI`),
 explicit standard headers, no VLAs or builtins. `DenormalGuard.h` now uses
