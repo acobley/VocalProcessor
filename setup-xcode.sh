@@ -9,6 +9,7 @@
 #   ./setup-xcode.sh --minimal        --no-validator plus no moduleinfo.json
 #   ./setup-xcode.sh --no-au          skip the Audio Unit (.component) target
 #   ./setup-xcode.sh --clean          throw away build/ first
+#   ./setup-xcode.sh --native         this Mac's architecture only (faster)
 #
 #   VST3_SDK_ROOT=/path ./setup-xcode.sh    use an SDK you already have
 #-----------------------------------------------------------------------------
@@ -34,6 +35,9 @@ CLEAN=0
 VALIDATOR=ON
 MODULEINFO=ON
 BUILD_AU=ON
+# Release builds are universal; --native halves the build time while you are
+# iterating, at the cost of a binary that only runs on this kind of Mac.
+UNIVERSAL=ON
 
 for arg in "$@"; do
 	case "$arg" in
@@ -43,6 +47,7 @@ for arg in "$@"; do
 		--minimal)      VALIDATOR=OFF; MODULEINFO=OFF ;;
 		--no-au)        BUILD_AU=OFF ;;
 		--clean)        CLEAN=1 ;;
+		--native)       UNIVERSAL=OFF ;;
 		-h|--help)      sed -n '3,15p' "$0"; exit 0 ;;
 		*)              echo "unknown option: $arg"; exit 1 ;;
 	esac
@@ -155,6 +160,7 @@ fi
 
 CMAKE_ARGS="-DSMTG_RUN_VST_VALIDATOR=$VALIDATOR -DSMTG_CREATE_MODULE_INFO=$MODULEINFO"
 CMAKE_ARGS="$CMAKE_ARGS -DPORT_BUILD_AU=$BUILD_AU"
+CMAKE_ARGS="$CMAKE_ARGS -DPORT_UNIVERSAL=$UNIVERSAL"
 if [ "$GENERATOR" = "Unix Makefiles" ]; then
 	CMAKE_ARGS="$CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release"
 fi

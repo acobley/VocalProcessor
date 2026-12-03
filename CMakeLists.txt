@@ -31,6 +31,21 @@ cmake_minimum_required(VERSION 3.25.0)
 set(CMAKE_OSX_DEPLOYMENT_TARGET 12.0 CACHE STRING "macOS deployment target")
 
 #-----------------------------------------------------------------------------
+# UNIVERSAL BUILDS. The installer advertises x86_64 and arm64, so a release
+# must contain both, or on an Intel Mac (or a host under Rosetta) it installs
+# and loads nothing. Set BEFORE project(), which is when the compiler checks
+# bake in the architectures. A clean build takes about twice as long;
+# ./setup-xcode.sh --native (-DPORT_UNIVERSAL=OFF) builds for this Mac only.
+#
+# Verify with:  lipo -archs build/VST3/Release/<Name>.vst3/Contents/MacOS/<Name>
+#-----------------------------------------------------------------------------
+option(PORT_UNIVERSAL "Build arm64 + x86_64 (release builds should)" ON)
+
+if(APPLE AND PORT_UNIVERSAL AND NOT CMAKE_OSX_ARCHITECTURES)
+    set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "" FORCE)
+endif()
+
+#-----------------------------------------------------------------------------
 # PLUG-IN IDENTITY  --  this is the block to edit
 #
 # PLUGIN_NAME is used for the target, the bundle, the Xcode scheme and the
@@ -261,6 +276,31 @@ if(APPLE)
         set(PORT_ADHOC_SIGN ON)
         message(STATUS "${PLUGIN_NAME}: no signing identity given - bundles will be ad-hoc signed")
     endif()
+endif()
+
+#-----------------------------------------------------------------------------
+# KEEP THE BUILD MACHINE'S PATHS OUT OF THE SHIPPED BINARY
+#
+# VSTGUI's assert macros embed __FILE__, so a release build carries about
+# fifty absolute paths naming the home directory it was built in - public
+# once the installer is. -ffile-prefix-map rewrites them at compile time
+# (-fdebug-prefix-map does NOT: it leaves __FILE__ alone). It must come
+# before the SDK's add_subdirectory, because the paths are in VSTGUI's
+# translation units, not ours. Guarded: an unknown flag is a hard error on
+# an older toolchain, and this is cosmetic. Only a fresh configure picks it up.
+#-----------------------------------------------------------------------------
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag("-ffile-prefix-map=/a=b" PORT_HAVE_FILE_PREFIX_MAP)
+
+if(PORT_HAVE_FILE_PREFIX_MAP)
+    add_compile_options(
+        "-ffile-prefix-map=${CMAKE_SOURCE_DIR}=${PLUGIN_NAME}"
+        "-ffile-prefix-map=${VST3_SDK_ROOT}=vst3sdk"
+        "-ffile-prefix-map=${CMAKE_BINARY_DIR}=build")
+    message(STATUS "${PLUGIN_NAME}: build paths will be stripped from the binary")
+else()
+    message(STATUS "${PLUGIN_NAME}: this compiler has no -ffile-prefix-map, so "
+                   "the binary will carry absolute build paths")
 endif()
 
 # Only build what this plug-in needs.
