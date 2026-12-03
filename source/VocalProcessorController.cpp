@@ -163,6 +163,47 @@ tresult PLUGIN_API Controller::setParamNormalized (ParamID tag, ParamValue value
 }
 
 //------------------------------------------------------------------------
+// Following the processor's preset - see VocalProcessorIDs.h.
+//------------------------------------------------------------------------
+void Controller::requestProgram ()
+{
+	if (auto* message = allocateMessage ())
+	{
+		FReleaser releaser (message);
+		message->setMessageID (kProgramRequestMessage);
+		sendMessage (message);
+	}
+}
+
+tresult PLUGIN_API Controller::notify (IMessage* message)
+{
+	if (message == nullptr)
+		return kInvalidArgument;
+	if (std::strcmp (message->getMessageID (), kProgramMessage) == 0)
+	{
+		int64 index = -1;
+		if (message->getAttributes ()->getInt (kProgramAttribute, index) != kResultOk
+		    || index < 0 || index >= factoryPresetCount ())
+			return kResultFalse;
+		const int now = static_cast<int> (index);
+		// Only an answer that CHANGED moves the panel: one that differs
+		// from the panel because the user has just picked another preset
+		// is the processor not having caught up yet.
+		const bool moved = now != mLastReportedProgram;
+		mLastReportedProgram = now;
+		if (moved && presetIndexFromNormalized (getParamNormalized (kProgram)) != now)
+		{
+			// The value and the knobs, not an edit: nothing goes back to
+			// the host, so automation is not written over.
+			EditControllerEx1::setParamNormalized (kProgram, presetNormalizedFromIndex (now));
+			showPreset (now);
+		}
+		return kResultOk;
+	}
+	return EditControllerEx1::notify (message);
+}
+
+//------------------------------------------------------------------------
 // The processor's state, read with exactly the processor's layout. A
 // short stream leaves what it does not mention at the default.
 //------------------------------------------------------------------------

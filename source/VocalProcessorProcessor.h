@@ -12,6 +12,7 @@
 
 #include "public.sdk/source/vst/vstaudioeffect.h"
 
+#include <atomic>
 #include <vector>
 
 namespace VocalProcessor {
@@ -43,15 +44,18 @@ public:
 
 	Steinberg::uint32 PLUGIN_API getTailSamples () SMTG_OVERRIDE;
 
+	/** Answers the controller's "which preset?" (UI thread). */
+	Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
+
 private:
 	void applyParameterChanges (Steinberg::Vst::IParameterChanges* changes);
 	void applyPreset (int index);
 	void pushAllToDsp ();
 
-	Dsp mDsp;
+	Engine mDsp;   // two Dsps and the preset crossfade
 	double mParams[kNumParams];   // normalised, what the host sees
 	bool mBypass = false;
-	int mProgram = 0;
+	std::atomic<int> mProgram { 0 };   // set on the audio thread, read in notify()
 	double mSampleRate = 44100.0;
 
 	// 64-bit hosts go through these; the line itself is 32-bit float in

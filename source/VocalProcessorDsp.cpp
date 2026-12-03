@@ -135,6 +135,18 @@ struct Dsp::Channel
 	Biquad dcBlock;
 	OnePoleLowPass tiltPre, tiltPost;
 	EnvelopeFollower sag;
+	HalfBand osUp1, osUp2, osDown1, osDown2;   // the drive's 4x
+	double adaaPrev = 0.0, adaaPrevF = 0.0, adaaG = 0.0, adaaB = 0.0;
+	int adaaCurve = -1;
+	void resetDrive ()
+	{
+		dcBlock.reset ();
+		tiltPre.reset ();
+		tiltPost.reset ();
+		osUp1.reset (); osUp2.reset (); osDown1.reset (); osDown2.reset ();
+		adaaPrev = adaaPrevF = adaaG = adaaB = 0.0;
+		adaaCurve = -1;
+	}
 	Hilbert hilbert;
 	SpeechVocoder vocoder;
 	Biquad aaPre[2], aaPost[2];
@@ -162,9 +174,7 @@ struct Dsp::Channel
 		for (auto& f : lowCut) f.reset ();
 		for (auto& f : highCut) f.reset ();
 		honk.reset ();
-		dcBlock.reset ();
-		tiltPre.reset ();
-		tiltPost.reset ();
+		resetDrive ();
 		sag.reset ();
 		hilbert.reset ();
 		vocoder.reset ();
@@ -226,6 +236,8 @@ void Dsp::setSampleRate (double fs)
 	mTalk.setSampleRate (fs);
 	mVoiced.setSampleRate (fs);
 	mBypassStep = 1.0 / (0.010 * fs);
+	mBlockFadeStep = 1.0 / (0.005 * fs);
+	mEchoTapStep = 1.0 / (0.030 * fs);
 	mHoldLength = std::max (1, static_cast<int> (kHoldMs * 0.001 * fs));
 	mBeepLength = std::max (1, static_cast<int> (kBeepMs * 0.001 * fs));
 
@@ -257,8 +269,15 @@ void Dsp::setSampleRate (double fs)
 		ch.echoDamp.setCutoff (fs, 4000.0);
 		ch.rattleHigh.setHighPass (fs, 1500.0, 0.7071);
 		ch.sag.setTimes (fs, 5.0, 150.0);
+		// 1x <-> 2x passes flat to 0.4 fs; 2x <-> 4x only has to clear
+		// the images of that, so three coefficients do.
+		ch.osUp1.design (4, 0.1);
+		ch.osDown1.design (4, 0.1);
+		ch.osUp2.design (3, 0.25);
+		ch.osDown2.design (3, 0.25);
 	}
 	mLevelDetector.setTimes (fs, 5.0, 150.0);
+	mDropEnv.setTimes (fs, 1.0, 60.0);
 	reset ();
 }
 
@@ -283,6 +302,12 @@ void Dsp::reset ()
 	mDropRng.setSeed (0xD509u);
 	mDropRemaining = 0;
 	mDropGain = 1.0;
+	mDropEnv.reset ();
+	settleFades ();
+	mCodecAaRun = false;
+	mEchoTapA = mEchoTapB = mSmooth[kEchoTime].target () * 0.001 * mFs;
+	mEchoTapMix = 0.0;
+	mEchoTapMoving = false;
 	mWobblePhase = 0.0;
 	mHumPhase = mWhistlePhase = mBeepPhase = 0.0;
 	mDriftLfo.reset (0xD21Fu);
@@ -363,10 +388,70 @@ bool Dsp::changed (std::initializer_list<int> ids)
 //------------------------------------------------------------------------
 // The control-rate step: smoothers, activity, gains, coefficients.
 //------------------------------------------------------------------------
+//------------------------------------------------------------------------
+// The Off ends of the cut filters and of the codec rate. A glide TO Off
+// sweeps through settings that are not a wire - a filter at 20 kHz, a
+// sample-and-hold just under the host rate dropping one sample in
+// thousands - and the block then cuts out; that clicked by 4 to 20 dB.
+// So a block asked for Off holds its last setting and fades out over
+// 5 ms; one asked for a setting from Off jumps to it and fades in.
+// Between two real settings everything glides as before.
+//------------------------------------------------------------------------
+void Dsp::offEnds ()
+{
+	const bool bitsOn = stepped (kBits) < static_cast<int> (kBitsOff);
+	struct End { int id; double off; BlockFade* fade; bool* want; bool canHold; };
+	const End ends[] = {
+		{ kLowCut,      kCutOffLow,    &mLowCutFade,   &mLowCutWant,   true },
+		{ kHighCut,     kCutOffHigh,   &mHighCutFade,  &mHighCutWant,  true },
+		{ kCodecRate,   kCodecRateOff, &mCodecFade,    &mCodecWant,    ! bitsOn },
+		{ kPostLowCut,  kCutOffLow,    &mPostLowFade,  &mPostLowWant,  true },
+		{ kPostHighCut, kCutOffHigh,   &mPostHighFade, &mPostHighWant, true },
+	};
+	for (const End& e : ends)
+	{
+		Smoother& sm = mSmooth[e.id];
+		const bool wantOff = sm.target () == e.off;
+		if (e.id == kCodecRate)
+			*e.want = ! wantOff || bitsOn;
+		else
+			*e.want = ! wantOff;
+		if (wantOff && sm.value () != e.off)
+		{
+			// Hold while it fades out (the smoother is not stepped), then
+			// land on Off exactly. With Bits on, the codec stays in and
+			// only its rate goes: no fade to hide behind, so it jumps.
+			if (! e.canHold || e.fade->gain <= 0.0)
+				sm.jump (e.off);
+		}
+		else if (! wantOff && sm.value () == e.off)
+			sm.jump (sm.target ());
+		else
+			sm.step (mSpan[e.id]);
+	}
+}
+
+/** After reset or a snap: every fade at its end, so nothing fades in from
+    a standing start. */
+void Dsp::settleFades ()
+{
+	const auto put = [] (BlockFade& f, bool on) { f.gain = on ? 1.0 : 0.0; };
+	const bool bitsOn = stepped (kBits) < static_cast<int> (kBitsOff);
+	put (mLowCutFade, mSmooth[kLowCut].target () > kCutOffLow);
+	put (mHighCutFade, mSmooth[kHighCut].target () < kCutOffHigh);
+	put (mCodecFade, mSmooth[kCodecRate].target () < kCodecRateOff || bitsOn);
+	put (mPostLowFade, mSmooth[kPostLowCut].target () > kCutOffLow);
+	put (mPostHighFade, mSmooth[kPostHighCut].target () < kCutOffHigh);
+	mDriveFade = (mSmooth[kDrive].target () > 0.0 || mSmooth[kBias].target () != 0.0) ? 1.0 : 0.0;
+	mDriveRunning = false;   // so its state is cleared on the first sample
+}
+
 void Dsp::controlStep ()
 {
 	for (int id = 0; id < static_cast<int> (kNumParams); ++id)
-		mSmooth[id].step (mSpan[id]);
+		if (id != kLowCut && id != kHighCut && id != kCodecRate && id != kPostLowCut && id != kPostHighCut)
+			mSmooth[id].step (mSpan[id]);
+	offEnds ();
 
 	// Gains ramp per sample from the last step's value to this one's.
 	mInGain0 = mInGain1;  mInGain1 = dbToGain (sm (kInputGain));
@@ -376,7 +461,7 @@ void Dsp::controlStep ()
 
 	// The off ends are exact: the smoothers snap and the table returns its
 	// ends exactly, so these are equalities in effect.
-	const bool wasLow = mLowCutOn, wasHigh = mHighCutOn, wasVoc = mVocoderOn;
+	const bool wasVoc = mVocoderOn;
 	const bool wasEcho = mEchoOn, wasRoom = mRoomOn, wasHorn = mHornOn;
 
 	mLowCutOn = sm (kLowCut) > kCutOffLow;
@@ -410,10 +495,6 @@ void Dsp::controlStep ()
 	// past.
 	for (auto& ch : mCh)
 	{
-		if (mLowCutOn && ! wasLow)
-			for (auto& f : ch.lowCut) f.reset ();
-		if (mHighCutOn && ! wasHigh)
-			for (auto& f : ch.highCut) f.reset ();
 		if (mVocoderOn && ! wasVoc)
 			ch.vocoder.reset ();
 		if (mEchoOn && ! wasEcho)
@@ -504,6 +585,8 @@ void Dsp::updateCoefficients ()
 		const double rate = sm (kCodecRate);
 		const double aa = sm (kAntiAlias);
 		mCodecAa = mRateOn && aa > 0.0;
+		if (mRateOn || mBitsOn)
+			mCodecAaRun = mCodecAa;
 		if (mCodecAa)
 		{
 			const double lo = 0.45 * rate, hi = 0.49 * fs;
@@ -572,7 +655,7 @@ void Dsp::updateCoefficients ()
 	// Space.
 	if (changed ({ kEchoTime, kEchoLevel }))
 	{
-		mEchoDelay = sm (kEchoTime) * 0.001 * fs;
+		mEchoDelay = mSmooth[kEchoTime].target () * 0.001 * fs;
 		mEchoGain = (sm (kEchoLevel) > kLevelOffDb) ? dbToGain (sm (kEchoLevel)) : 0.0;
 	}
 }
@@ -602,6 +685,218 @@ double Dsp::shape (int curve, double x) const
 			return std::tanh (std::fabs (x));
 		default:
 			return std::tanh (x);
+	}
+}
+
+//------------------------------------------------------------------------
+// Engine: the preset crossfade.
+//------------------------------------------------------------------------
+void Engine::setSampleRate (double fs)
+{
+	mFs = fs;
+	for (auto& d : mDsp)
+		d.setSampleRate (fs);
+	const std::size_t hist = static_cast<std::size_t> (std::max (1.0, 0.050 * fs));
+	for (int c = 0; c < 2; ++c)
+	{
+		mHistory[c].assign (hist, 0.0f);
+		mWarm[c].assign (hist, 0.0f);
+		mScratch[c].assign (kChunk, 0.0f);
+		mOld[c].assign (kChunk, 0.0f);
+	}
+	setCrossfadeMs (mFadeMs);
+	reset ();
+}
+
+void Engine::setCrossfadeMs (double ms)
+{
+	mFadeMs = std::max (0.0, ms);
+	mFadeLength = std::max (1, static_cast<int> (mFadeMs * 0.001 * mFs + 0.5));
+}
+
+void Engine::reset ()
+{
+	mDsp[mLive].reset ();
+	mFadeLeft = 0;
+	mHasPending = false;
+	mHasRun = false;
+	for (auto& h : mHistory)
+		std::fill (h.begin (), h.end (), 0.0f);
+	mHistoryPos = 0;
+	mHistoryFull = false;
+}
+
+void Engine::setNormalized (ParamID id, double normalized)
+{
+	mDsp[mLive].setNormalized (id, normalized);
+	if (mHasPending && id < kNumParams)
+		mPending[id] = normalized;
+}
+
+void Engine::setBypass (bool bypass)
+{
+	mBypass = bypass;
+	for (auto& d : mDsp)
+		d.setBypass (bypass);
+}
+
+void Engine::changePreset (const double* normalized)
+{
+	if (! mHasRun || mFadeMs <= 0.0)
+	{
+		// Nothing playing yet, or the negative control: straight in.
+		for (ParamID id = 0; id < kNumParams; ++id)
+			mDsp[mLive].setNormalized (id, normalized[id]);
+		if (! mHasRun)
+			mDsp[mLive].snapToTargets ();
+		return;
+	}
+	if (mFadeLeft > 0)
+	{
+		std::copy (normalized, normalized + kNumParams, mPending);
+		mHasPending = true;
+		return;
+	}
+	start (normalized);
+}
+
+void Engine::start (const double* normalized)
+{
+	const int next = 1 - mLive;
+	Dsp& d = mDsp[next];
+	for (ParamID id = 0; id < kNumParams; ++id)
+		d.setNormalized (id, normalized[id]);
+	d.setBypass (mBypass);
+	d.reset ();   // snaps to the targets and clears every state
+
+	// Warm it on the recent input, oldest first, so its filters, leveller,
+	// talk gate and envelopes are where they would have been.
+	const int len = static_cast<int> (mHistory[0].size ());
+	const int count = mHistoryFull ? len : mHistoryPos;
+	const int first = mHistoryFull ? mHistoryPos : 0;
+	for (int c = 0; c < 2; ++c)
+		for (int i = 0; i < count; ++i)
+			mWarm[c][static_cast<std::size_t> (i)] = mHistory[c][static_cast<std::size_t> ((first + i) % len)];
+	for (int pos = 0; pos < count; pos += kChunk)
+	{
+		const int n = std::min (kChunk, count - pos);
+		const float* ip[2] = { mWarm[0].data () + pos, mWarm[1].data () + pos };
+		float* op[2] = { mScratch[0].data (), mScratch[1].data () };
+		d.process (ip, 2, op, 2, n);
+	}
+
+	mLive = next;
+	mFadeLeft = mFadeLength;
+}
+
+void Engine::process (const float* const* in, int inChannels,
+                      float* const* out, int outChannels, int frames)
+{
+	if (frames <= 0)
+		return;
+	mHasRun = true;
+	if (mFadeLeft <= 0)
+	{
+		processChunk (in, inChannels, out, outChannels, frames);
+		return;
+	}
+	for (int pos = 0; pos < frames; pos += kChunk)
+	{
+		const int n = std::min (kChunk, frames - pos);
+		const float* ip[2] = { nullptr, nullptr };
+		for (int c = 0; c < std::min (inChannels, 2); ++c)
+			ip[c] = (in != nullptr && in[c] != nullptr) ? in[c] + pos : nullptr;
+		float* op[2] = { nullptr, nullptr };
+		for (int c = 0; c < std::min (outChannels, 2); ++c)
+			op[c] = (out[c] != nullptr) ? out[c] + pos : nullptr;
+		processChunk (in != nullptr ? ip : nullptr, inChannels, op, outChannels, n);
+	}
+}
+
+void Engine::processChunk (const float* const* in, int inChannels,
+                           float* const* out, int outChannels, int frames)
+{
+	// Keep the history (what both patches hear).
+	const int len = static_cast<int> (mHistory[0].size ());
+	for (int i = 0; i < frames; ++i)
+	{
+		for (int c = 0; c < 2; ++c)
+		{
+			const int src = (inChannels == 1) ? 0 : c;
+			float v = 0.0f;
+			if (in != nullptr && src < inChannels && in[src] != nullptr)
+				v = std::isfinite (in[src][i]) ? in[src][i] : 0.0f;
+			mHistory[c][static_cast<std::size_t> (mHistoryPos)] = v;
+		}
+		if (++mHistoryPos >= len)
+		{
+			mHistoryPos = 0;
+			mHistoryFull = true;
+		}
+	}
+
+	if (mFadeLeft <= 0)
+	{
+		mDsp[mLive].process (in, inChannels, out, outChannels, frames);
+		return;
+	}
+
+	// Mid-crossfade (frames <= kChunk here). The old patch renders into
+	// scratch, the new one in place, then they are mixed.
+	Dsp& old = mDsp[1 - mLive];
+	float* op[2] = { mOld[0].data (), mOld[1].data () };
+	old.process (in, inChannels, op, 2, frames);
+	mDsp[mLive].process (in, inChannels, out, outChannels, frames);
+	for (int i = 0; i < frames; ++i)
+	{
+		const double t = 1.0 - static_cast<double> (std::max (0, mFadeLeft - i)) / mFadeLength;
+		if (t >= 1.0)
+			break;   // the rest of the chunk is the new patch alone, exactly
+		const double g = 0.5 - 0.5 * std::cos (kPi * t);   // raised cosine; the two gains sum to 1
+		for (int c = 0; c < std::min (outChannels, 2); ++c)
+			if (out[c] != nullptr)
+			{
+				const double o = mOld[static_cast<std::size_t> (c)][static_cast<std::size_t> (i)];
+				out[c][i] = static_cast<float> (o + g * (double (out[c][i]) - o));
+			}
+	}
+	mFadeLeft = std::max (0, mFadeLeft - frames);
+	if (mFadeLeft <= 0 && mHasPending)
+	{
+		mHasPending = false;
+		start (mPending);
+	}
+}
+
+//------------------------------------------------------------------------
+// The five curves' antiderivatives, for ADAA: (F(x) - F(x1)) / (x - x1) is
+// the curve averaged over the step, which is what removes the aliasing.
+// Any constant will do; each is continuous where its curve has a corner.
+//------------------------------------------------------------------------
+double Dsp::shapeIntegral (int curve, double x)
+{
+	const auto logCosh = [] (double v) {
+		const double a = std::fabs (v);
+		return a + std::log1p (std::exp (-2.0 * a)) - 0.69314718055994531;
+	};
+	switch (curve)
+	{
+		case kCurveTube:
+			return (x >= 0.0) ? x + std::exp (-x) - 1.0
+			                  : (std::exp (1.5 * x) / 1.5 - x) / 1.5 - 1.0 / 2.25;
+		case kCurveHard:
+			return (std::fabs (x) <= 1.0) ? 0.5 * x * x : std::fabs (x) - 0.5;
+		case kCurveFold:
+		{
+			// The triangle has zero mean, so its integral is periodic too.
+			double t = (x + 1.0) * 0.25;
+			t -= std::floor (t);
+			return 4.0 * ((t < 0.5) ? 2.0 * t * t - t : 3.0 * t - 2.0 * t * t - 1.0);
+		}
+		case kCurveRectify:
+			return (x >= 0.0) ? logCosh (x) : -logCosh (x);
+		default:
+			return logCosh (x);
 	}
 }
 
@@ -781,6 +1076,7 @@ void Dsp::process (const float* const* in, int inChannels,
 		const int dropLen = std::max (1, static_cast<int> (sm (kDropoutLength) * 0.001 * fs));
 		const int fill = stepped (kDropoutFill);
 		const double dropRamp = 1.0 / (0.002 * fs);
+		const double driveFadeStep = 1.0 / (0.005 * fs);
 		const double wobbleRate = sm (kWobbleRate);
 		const double wobbleAmp = sm (kWobbleDepth) / (kTwoPi * wobbleRate) * fs;   // samples
 		const double spkAmt = sm (kSpeakerAmount), rattle = sm (kRattle);
@@ -791,7 +1087,11 @@ void Dsp::process (const float* const* in, int inChannels,
 		const double ratio = sm (kRatio), threshold = sm (kThreshold);
 		const double invMu = (mMu > 0.0) ? 1.0 / std::log1p (mMu) : 0.0;
 
-		const auto noiseLevel = [&] () { return 0.1 * mDropRng.bipolar () * 1.7320508; };
+		// Noise fill sits 6 dB under the RMS of the signal it replaces
+		// (0.35 x a sine's peak envelope), so a dropout on silence is silent
+		// and one in loud speech does not burst far above it. A fixed
+		// -20 dBFS fill stood ~35 dB over the hiss on an idle channel.
+		const auto noiseLevel = [&] () { return 0.35 * mDropEnv.value () * mDropRng.bipolar () * 1.7320508; };
 
 		for (int i = 0; i < n; ++i)
 		{
@@ -846,18 +1146,37 @@ void Dsp::process (const float* const* in, int inChannels,
 			double x[2] = { dry[0] * inGain, dry[1] * inGain };
 
 			// Pre-filter.
-			if (mLowCutOn || mHighCutOn || mHonkOn)
+			const bool lowRun = mLowCutOn && mLowCutFade.running (mLowCutWant);
+			const bool highRun = mHighCutOn && mHighCutFade.running (mHighCutWant);
+			if (lowRun || highRun || mHonkOn)
 			{
 				const int nl = sectionsFor (mLowSlope), nh = sectionsFor (mHighSlope);
+				const bool lowStart = mLowCutFade.starting (mLowCutWant), highStart = mHighCutFade.starting (mHighCutWant);
+				if (lowRun)
+					mLowCutFade.advance (mLowCutWant, mBlockFadeStep);
+				if (highRun)
+					mHighCutFade.advance (mHighCutWant, mBlockFadeStep);
 				for (int c = 0; c < 2; ++c)
 				{
 					Channel& ch = mCh[static_cast<std::size_t> (c)];
-					if (mLowCutOn)
+					if (lowRun)
+					{
+						if (lowStart)
+							for (auto& f : ch.lowCut) f.reset ();
+						double y = x[c];
 						for (int s = 0; s < nl; ++s)
-							x[c] = ch.lowCut[s].process (x[c]);
-					if (mHighCutOn)
+							y = ch.lowCut[s].process (y);
+						x[c] = mLowCutFade.mix (x[c], y);
+					}
+					if (highRun)
+					{
+						if (highStart)
+							for (auto& f : ch.highCut) f.reset ();
+						double y = x[c];
 						for (int s = 0; s < nh; ++s)
-							x[c] = ch.highCut[s].process (x[c]);
+							y = ch.highCut[s].process (y);
+						x[c] = mHighCutFade.mix (x[c], y);
+					}
 					if (mHonkOn)
 						x[c] = ch.honk.process (x[c]);
 				}
@@ -883,9 +1202,22 @@ void Dsp::process (const float* const* in, int inChannels,
 				x[1] *= g;
 			}
 
-			// Drive.
-			if (mDriveOn)
+			// Drive. The curve runs at four times the rate, with first-order
+			// antiderivative anti-aliasing on top: a hard curve's harmonics
+			// run far past Nyquist, and at 1x they fold back as junk that is
+			// no harmonic of the voice (THE_LAB, 2026-11-28: a spur 6.7 dB
+			// under a 10 kHz tone). The half-bands cost about 2.7 samples
+			// of group delay, so the block fades in and out over 5 ms.
+			if (mDriveOn || mDriveFade > 0.0)
 			{
+				if (! mDriveRunning)
+				{
+					for (auto& ch : mCh)
+						ch.resetDrive ();
+					mDriveRunning = true;
+				}
+				mDriveFade = mDriveOn ? std::min (1.0, mDriveFade + driveFadeStep)
+				                      : std::max (0.0, mDriveFade - driveFadeStep);
 				for (int c = 0; c < 2; ++c)
 				{
 					Channel& ch = mCh[static_cast<std::size_t> (c)];
@@ -901,15 +1233,50 @@ void Dsp::process (const float* const* in, int inChannels,
 					const double sag = (sagAmt > 0.0) ? sagAmt * std::min (1.0, ch.sag.process (input)) : 0.0;
 					const double g = mDriveGain * (1.0 + 2.0 * sag);
 					const double b = bias + 0.3 * sag;
-					double y = shape (curve, g * s + b) - shape (curve, b);
-					y *= mDriveMakeUp / (1.0 + 1.5 * sag);
+					// ADAA remembers the last argument, g x + b. When the gain
+					// or bias moves, re-express it at the new ones, or the
+					// average spans two gains and the make-up (applied at
+					// 4x too, so the down-sampler never mixes levels)
+					// leaves a step behind every control change.
+					if (g != ch.adaaG || b != ch.adaaB || curve != ch.adaaCurve)
+					{
+						if (ch.adaaG != 0.0)
+							ch.adaaPrev = (ch.adaaPrev - ch.adaaB) * (g / ch.adaaG) + b;
+						ch.adaaG = g;
+						ch.adaaB = b;
+						ch.adaaCurve = curve;
+						ch.adaaPrevF = shapeIntegral (curve, ch.adaaPrev);
+					}
+					const double offset = shape (curve, b);
+					const double makeUp = mDriveMakeUp / (1.0 + 1.5 * sag);
+					double h0 = 0.0, h1 = 0.0, u[4];
+					ch.osUp1.up (s, h0, h1);
+					ch.osUp2.up (h0, u[0], u[1]);
+					ch.osUp2.up (h1, u[2], u[3]);
+					for (double& v : u)
+					{
+						const double arg = g * v + b;
+						const double F = shapeIntegral (curve, arg);
+						const double d = arg - ch.adaaPrev;
+						const double curved = (std::fabs (d) < 1e-6) ? shape (curve, 0.5 * (arg + ch.adaaPrev))
+						                                             : (F - ch.adaaPrevF) / d;
+						ch.adaaPrev = arg;
+						ch.adaaPrevF = F;
+						v = (curved - offset) * makeUp;
+					}
+					const double d0 = ch.osDown2.down (u[0], u[1]);
+					const double d1 = ch.osDown2.down (u[2], u[3]);
+					double y = ch.osDown1.down (d0, d1);
 					if (tiltOn)
 					{
 						const double lp = ch.tiltPost.process (y);
 						y = lp / mTiltLow + (y - lp) / mTiltHigh;
 					}
-					x[c] = ch.dcBlock.process (y);
+					y = ch.dcBlock.process (y);
+					x[c] = (mDriveFade >= 1.0) ? y : input + mDriveFade * (y - input);
 				}
+				if (mDriveFade <= 0.0)
+					mDriveRunning = false;
 			}
 
 			// Modulator.
@@ -947,8 +1314,13 @@ void Dsp::process (const float* const* in, int inChannels,
 			}
 
 			// Codec.
-			if (mVocoderOn || mRateOn || mBitsOn)
+			const bool codecOn = mCodecWant;
+			const bool codecRun = (mRateOn || mBitsOn) && mCodecFade.running (codecOn);
+			if (mVocoderOn || codecRun)
 			{
+				const bool codecStart = mCodecFade.starting (codecOn);
+				if (codecRun)
+					mCodecFade.advance (codecOn, mBlockFadeStep);
 				bool take = true;
 				if (mRateOn)
 				{
@@ -966,9 +1338,16 @@ void Dsp::process (const float* const* in, int inChannels,
 						const double w = ch.vocoder.process (s, mIsVoiced);
 						s += vocAmt * (w - s);
 					}
-					if (mRateOn || mBitsOn)
+					if (codecRun)
 					{
-						if (mCodecAa)
+						if (codecStart)
+						{
+							for (auto& f : ch.aaPre) f.reset ();
+							for (auto& f : ch.aaPost) f.reset ();
+							ch.held = 0.0;
+						}
+						const double codecDry = s;
+						if (mCodecAaRun)
 							s = ch.aaPre[1].process (ch.aaPre[0].process (s));
 						if (take)
 						{
@@ -992,8 +1371,9 @@ void Dsp::process (const float* const* in, int inChannels,
 							ch.held = q;
 						}
 						s = ch.held;
-						if (mCodecAa)
+						if (mCodecAaRun)
 							s = ch.aaPost[1].process (ch.aaPost[0].process (s));
+						s = mCodecFade.mix (codecDry, s);
 					}
 					x[c] = s;
 				}
@@ -1017,6 +1397,10 @@ void Dsp::process (const float* const* in, int inChannels,
 			}
 			if (mDropoutsOn)
 			{
+				// Tracked only while the signal is through, so the fill
+				// keeps the level of what was lost for the whole dropout.
+				if (mDropGain >= 1.0 && mDropRemaining <= 0)
+					mDropEnv.process (std::max (std::fabs (x[0]), std::fabs (x[1])));
 				if (mDropRemaining <= 0 && dropP > 0.0 && mDropRng.uniform () < dropP)
 					mDropRemaining = dropLen;
 				const double target = (mDropRemaining > 0) ? 0.0 : 1.0;
@@ -1108,17 +1492,62 @@ void Dsp::process (const float* const* in, int inChannels,
 			}
 
 			// Post-filter.
-			if (mPostLowOn || mPostHighOn)
+			const bool postLowRun = mPostLowOn && mPostLowFade.running (mPostLowWant);
+			const bool postHighRun = mPostHighOn && mPostHighFade.running (mPostHighWant);
+			if (postLowRun || postHighRun)
+			{
+				const bool lowStart = mPostLowFade.starting (mPostLowWant), highStart = mPostHighFade.starting (mPostHighWant);
+				if (postLowRun)
+					mPostLowFade.advance (mPostLowWant, mBlockFadeStep);
+				if (postHighRun)
+					mPostHighFade.advance (mPostHighWant, mBlockFadeStep);
 				for (int c = 0; c < 2; ++c)
 				{
 					Channel& ch = mCh[static_cast<std::size_t> (c)];
-					if (mPostLowOn)
-						x[c] = ch.postLow.process (x[c]);
-					if (mPostHighOn)
-						x[c] = ch.postHigh.process (x[c]);
+					if (postLowRun)
+					{
+						if (lowStart)
+							ch.postLow.reset ();
+						x[c] = mPostLowFade.mix (x[c], ch.postLow.process (x[c]));
+					}
+					if (postHighRun)
+					{
+						if (highStart)
+							ch.postHigh.reset ();
+						x[c] = mPostHighFade.mix (x[c], ch.postHigh.process (x[c]));
+					}
 				}
+			}
 
 			// Space.
+			if (mEchoOn)
+			{
+				// A new echo time is a 30 ms crossfade between two taps,
+				// one at a time; a newer request waits for the current one.
+				if (! mEchoTapMoving && mEchoDelay != mEchoTapA)
+				{
+					mEchoTapB = mEchoDelay;
+					mEchoTapMix = 0.0;
+					mEchoTapMoving = true;
+				}
+				if (mEchoTapMoving)
+				{
+					mEchoTapMix = std::min (1.0, mEchoTapMix + mEchoTapStep);
+					if (mEchoTapMix >= 1.0)
+					{
+						mEchoTapA = mEchoTapB;
+						mEchoTapMix = 0.0;
+						mEchoTapMoving = false;
+					}
+				}
+			}
+			else
+			{
+				// Silent: jump, so switching it on starts at the right time.
+				mEchoTapA = mEchoTapB = mEchoDelay;
+				mEchoTapMix = 0.0;
+				mEchoTapMoving = false;
+			}
 			if (mEchoOn || mRoomOn)
 				for (int c = 0; c < 2; ++c)
 				{
@@ -1127,7 +1556,9 @@ void Dsp::process (const float* const* in, int inChannels,
 					double y = s;
 					if (mEchoOn)
 					{
-						const double e = ch.echo.read (mEchoDelay);
+						double e = ch.echo.read (mEchoTapA);
+						if (mEchoTapMoving)
+							e += mEchoTapMix * (ch.echo.read (mEchoTapB) - e);
 						ch.echo.push (bounded (s + echoFb * ch.echoDamp.process (e)));
 						y += mEchoGain * e;
 					}

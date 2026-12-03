@@ -28,12 +28,20 @@ constexpr Steinberg::Vst::ProgramListID kPresetListId = 1;
 //------------------------------------------------------------------------
 // Processor <-> controller messages
 //
-// There are none yet. When the editor arrives and wants meters, remember:
-// a message sent from process() is silently DISCARDED by the host's
-// connection proxy (PORTING-GUIDE section 7). Anything the DSP produces
-// per block goes out through data.outputParameterChanges, or the
-// controller asks on a timer and the processor answers from notify(),
-// both of which are UI-thread - SpyBand's meter does the latter.
+// A message sent from process() is silently DISCARDED by the host's
+// connection proxy (PORTING-GUIDE section 7). So the controller asks on
+// the editor's timer and the processor answers from notify(), both on the
+// UI thread - SpyBand's meter does the same.
+//
+// The one exchange: WHICH PRESET THE PROCESSOR IS PLAYING. Automation of
+// the Preset parameter reaches the processor, but many VST3 hosts never
+// tell the controller, so the panel's preset name stayed put while the
+// sound changed (2026-11-29). The controller acts only when the answer
+// CHANGES, so a preset just picked on the panel, which the processor has
+// not seen yet, is never pulled back by a stale answer.
 //------------------------------------------------------------------------
+static const char* const kProgramRequestMessage = "VocalProcessorProgramRequest";
+static const char* const kProgramMessage        = "VocalProcessorProgram";
+static const char* const kProgramAttribute      = "Index";
 
 } // namespace VocalProcessor

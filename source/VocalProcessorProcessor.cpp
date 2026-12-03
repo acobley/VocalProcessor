@@ -142,10 +142,10 @@ void Processor::applyPreset (int index)
 		return;
 	mProgram = index;
 	for (ParamID id = 0; id < kNumParams; ++id)
-	{
 		mParams[id] = values[id];
-		mDsp.setNormalized (id, values[id]);
-	}
+	// A 30 ms crossfade to a second Dsp, not a glide of every parameter -
+	// see Engine in VocalProcessorDsp.h.
+	mDsp.changePreset (values);
 }
 
 //------------------------------------------------------------------------
@@ -310,6 +310,27 @@ tresult PLUGIN_API Processor::setState (IBStream* state)
 }
 
 //------------------------------------------------------------------------
+// The controller asking which preset is playing - see VocalProcessorIDs.h.
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::notify (IMessage* message)
+{
+	if (message == nullptr)
+		return kInvalidArgument;
+	if (std::strcmp (message->getMessageID (), kProgramRequestMessage) == 0)
+	{
+		if (auto* reply = allocateMessage ())
+		{
+			FReleaser releaser (reply);
+			reply->setMessageID (kProgramMessage);
+			reply->getAttributes ()->setInt (kProgramAttribute, mProgram.load ());
+			sendMessage (reply);
+		}
+		return kResultOk;
+	}
+	return AudioEffect::notify (message);
+}
+
+//------------------------------------------------------------------------
 tresult PLUGIN_API Processor::getState (IBStream* state)
 {
 	if (state == nullptr)
@@ -321,7 +342,7 @@ tresult PLUGIN_API Processor::getState (IBStream* state)
 	for (ParamID id = 0; id < kNumParams; ++id)
 		streamer.writeDouble (mParams[id]);
 	streamer.writeInt32 (mBypass ? 1 : 0);
-	streamer.writeInt32 (mProgram);
+	streamer.writeInt32 (mProgram.load ());
 	return kResultOk;
 }
 

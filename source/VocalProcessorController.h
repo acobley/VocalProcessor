@@ -39,11 +39,17 @@ public:
 	    null inside ~EditorView(), so compare upcast pointers. */
 	Steinberg::IPlugView* PLUGIN_API createView (Steinberg::FIDString name) SMTG_OVERRIDE;
 
+	/** Ask the processor which preset it is playing; the answer arrives at
+	    notify(). Called on the editor's timer. */
+	void requestProgram ();
+	Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
+
 private:
 	/** Show preset `index` on every parameter, without performEdit - the
 	    processor applies the same preset from the same table itself. */
 	void showPreset (int index);
 	bool mRestoring = false;
+	int mLastReportedProgram = -1;   // the processor's last answer
 };
 
 //------------------------------------------------------------------------

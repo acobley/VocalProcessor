@@ -233,6 +233,9 @@ public:
 	void setCoefficient (double k) { mK = k; }
 	void snap (double v) { mValue = mTarget = v; }
 	void setTarget (double v) { mTarget = v; }
+	/** Move the value and keep the target - a block holding its last
+	    setting while it fades out, or jumping in from Off. */
+	void jump (double v) { mValue = v; }
 	double target () const { return mTarget; }
 	double value () const { return mValue; }
 
@@ -253,6 +256,131 @@ private:
 	double mK = 0.05;
 	double mValue = 0.0;
 	double mTarget = 0.0;
+};
+
+//------------------------------------------------------------------------
+/** A block's own wet/dry fade, so a block that switches in or out at its
+    neutral end ("Off") does not step: a filter inserted at 20 kHz from
+    empty state is not a wire, and neither is one taken out. While the
+    gain is above zero the block keeps running; once it is back at zero
+    the block is skipped again and the path is bit-identical. */
+struct BlockFade
+{
+	double gain = 0.0;
+
+	bool running (bool on) const { return on || gain > 0.0; }
+	/** True on the sample the block starts from silence: clear its state. */
+	bool starting (bool on) const { return on && gain <= 0.0; }
+	void advance (bool on, double step)
+	{
+		gain = on ? std::min (1.0, gain + step) : std::max (0.0, gain - step);
+	}
+	double mix (double dry, double wet) const
+	{
+		return (gain >= 1.0) ? wet : dry + gain * (wet - dry);
+	}
+};
+
+//------------------------------------------------------------------------
+/** A polyphase IIR half-band filter, for 2x up- and down-sampling: two
+    chains of first-order allpasses at the LOW rate whose sum is a
+    half-band low-pass with an equiripple stop band. The coefficients are
+    designed at run time with Laurent de Soras' formulae (HIIR, after
+    Valenzuela & Constantinides). Minimum phase: it costs group delay (a
+    few samples, flat through the band), not latency a host could report.
+    Measured in the scratch prototype: 4 coefficients at transition 0.1
+    pass flat to 0.2 of the high rate; 3 at 0.25 stop -89 dB. */
+class HalfBand
+{
+public:
+	static constexpr int kMaxCoefs = 8;
+
+	void design (int coefs, double transition)
+	{
+		coefs = std::max (1, std::min (kMaxCoefs, coefs));
+		double k = std::tan ((1.0 - 2.0 * transition) * kPi * 0.25);
+		k *= k;
+		const double kk = std::pow (1.0 - k * k, 0.25);
+		const double e = 0.5 * (1.0 - kk) / (1.0 + kk);
+		const double e4 = e * e * e * e;
+		const double q = e * (1.0 + e4 * (2.0 + e4 * (15.0 + 150.0 * e4)));
+		const int order = 2 * coefs + 1;
+		mNa = mNb = 0;
+		for (int index = 0; index < coefs; ++index)
+		{
+			const int c = index + 1;
+			double num = 0.0, term = 0.0;
+			int sign = 1;
+			for (int i = 0; i == 0 || std::fabs (term) > 1e-100; ++i, sign = -sign)
+			{
+				term = ipow (q, i * (i + 1)) * std::sin ((2 * i + 1) * c * kPi / order) * sign;
+				num += term;
+			}
+			double den = 0.0;
+			sign = -1;
+			for (int i = 1; i == 1 || std::fabs (term) > 1e-100; ++i, sign = -sign)
+			{
+				term = ipow (q, i * i) * std::cos (2 * i * c * kPi / order) * sign;
+				den += term;
+			}
+			const double ww = num * std::pow (q, 0.25) / (den + 0.5);
+			const double w2 = ww * ww;
+			const double x = std::sqrt ((1.0 - w2 * k) * (1.0 - w2 / k)) / (1.0 + w2);
+			const double a = (1.0 - x) / (1.0 + x);
+			if (index % 2 == 0)
+				mA[mNa++].a = a;
+			else
+				mB[mNb++].a = a;
+		}
+		reset ();
+	}
+
+	void reset ()
+	{
+		for (auto& s : mA) s.x1 = s.y1 = 0.0;
+		for (auto& s : mB) s.x1 = s.y1 = 0.0;
+	}
+
+	/** One sample in, two out, in time order. */
+	void up (double x, double& first, double& second)
+	{
+		first = run (mA, mNa, x);
+		second = run (mB, mNb, x);
+	}
+
+	/** Two samples in, in time order, one out. */
+	double down (double first, double second)
+	{
+		return 0.5 * (run (mA, mNa, second) + run (mB, mNb, first));
+	}
+
+private:
+	struct Stage
+	{
+		double a = 0.0, x1 = 0.0, y1 = 0.0;
+	};
+	static double run (Stage* s, int n, double x)
+	{
+		for (int i = 0; i < n; ++i)
+		{
+			const double y = s[i].a * (x - s[i].y1) + s[i].x1;
+			s[i].x1 = x;
+			s[i].y1 = bounded (y);
+			x = y;
+		}
+		return x;
+	}
+	static double ipow (double x, int n)
+	{
+		double r = 1.0;
+		for (; n > 0; n >>= 1, x *= x)
+			if (n & 1)
+				r *= x;
+		return r;
+	}
+
+	Stage mA[kMaxCoefs], mB[kMaxCoefs];
+	int mNa = 0, mNb = 0;
 };
 
 //------------------------------------------------------------------------

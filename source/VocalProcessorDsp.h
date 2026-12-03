@@ -122,6 +122,8 @@ private:
 	int stepped (int id) const { return static_cast<int> (mSmooth[id].target () + 0.5); }
 
 	double shape (int curve, double x) const;
+	/** The curve's antiderivative, for first-order ADAA. */
+	static double shapeIntegral (int curve, double x);
 	void noiseSample (double& addL, double& addR);
 
 	double mFs = 44100.0;
@@ -163,6 +165,7 @@ private:
 	Random mDropRng { 0xD509u };
 	int mDropRemaining = 0;
 	double mDropGain = 1.0;
+	EnvelopeFollower mDropEnv;   // the level a noise-filled dropout replaces
 	int mHoldLength = 1;
 	double mWobblePhase = 0.0;
 
@@ -180,13 +183,98 @@ private:
 
 	// Drive's dB values, per control step.
 	double mDriveGain = 1.0, mDriveMakeUp = 1.0, mTiltLow = 1.0, mTiltHigh = 1.0;
+	// Drive's own fade: the oversampled curve trails the dry signal by a
+	// few samples, so switching it in or out is a 5 ms crossfade.
+	double mDriveFade = 0.0;
+	bool mDriveRunning = false;
 	double mHumGain = 0.0, mHissGain = 0.0, mCrackleGain = 0.0, mWhistleGain = 0.0;
 	double mTailGain = 0.0, mBeepGain = 0.0, mEchoGain = 0.0;
 	double mHornDelay = 0.0, mHornNorm = 1.0, mEchoDelay = 0.0;
 	double mQuantLevels = 0.0, mMu = 0.0;
 	bool mCodecAa = false;
 
+	// 5 ms fades for the blocks whose "Off" is the end of a glide.
+	BlockFade mLowCutFade, mHighCutFade, mCodecFade, mPostLowFade, mPostHighFade;
+	bool mCodecAaRun = false;    // the anti-alias filters stay in while the codec fades out
+	bool mLowCutWant = false, mHighCutWant = false, mCodecWant = false;
+	bool mPostLowWant = false, mPostHighWant = false;
+	void offEnds ();
+	void settleFades ();
+	double mBlockFadeStep = 0.0;
+
+	// Echo time does not glide - a gliding delay is a pitch sweep. It
+	// crossfades from the tap it has to the one asked for.
+	double mEchoTapA = 0.0, mEchoTapB = 0.0, mEchoTapMix = 0.0;
+	bool mEchoTapMoving = false;
+	double mEchoTapStep = 0.0;
+
 	std::vector<Channel> mCh;
+};
+
+//------------------------------------------------------------------------
+/** WHAT THE PROCESSOR RUNS: two Dsps and a crossfade between them.
+
+    A preset change sets every parameter at once. Gliding them all from
+    one patch to the other clicked in 54 of the 210 preset-to-preset
+    switches (up to 24 dB over either preset's own output): stepped
+    settings jump, blocks change their structure, delays and tails belong
+    to the old patch. So the incoming preset gets its own Dsp, warmed on
+    the last 50 ms of input, and the output crossfades to it over 30 ms
+    while the old one carries on as it was. Then the old one goes quiet.
+
+    A preset asked for while a crossfade is running waits for it to end
+    (at most 30 ms); a parameter moved meanwhile lands on the newest
+    patch. SDK-free, like Dsp, and never allocates outside setSampleRate. */
+class Engine
+{
+public:
+	static constexpr int kChunk = 256;   // the crossfade runs in chunks of this
+
+	/** Allocates. */
+	void setSampleRate (double fs);
+	void reset ();
+
+	/** A single parameter: to the live patch (and any preset waiting). */
+	void setNormalized (ParamID id, double normalized);
+	void setBypass (bool bypass);
+
+	/** Every parameter, normalised - a preset. Crossfades if audio has
+	    run since the last reset, otherwise applies at once. */
+	void changePreset (const double* normalized);
+
+	void process (const float* const* in, int inChannels,
+	              float* const* out, int outChannels, int frames);
+
+	double tailSeconds () const { return mDsp[mLive].tailSeconds (); }
+
+	/** The crossfade time; 0 restores the plain glide (the tests' negative
+	    control). */
+	void setCrossfadeMs (double ms);
+	bool crossfading () const { return mFadeLeft > 0; }
+	Dsp& live () { return mDsp[mLive]; }
+
+private:
+	void start (const double* normalized);
+	void processChunk (const float* const* in, int inChannels,
+	                   float* const* out, int outChannels, int frames);
+
+	Dsp mDsp[2];
+	int mLive = 0;
+	double mFs = 44100.0;
+	double mFadeMs = 30.0;
+	int mFadeLength = 1, mFadeLeft = 0;
+	bool mBypass = false;
+	bool mHasRun = false;
+
+	double mPending[kNumParams];
+	bool mHasPending = false;
+
+	// The last 50 ms of input, per channel, for warming the
+	// incoming patch.
+	std::vector<float> mHistory[2];
+	int mHistoryPos = 0;
+	bool mHistoryFull = false;
+	std::vector<float> mWarm[2], mScratch[2], mOld[2];
 };
 
 //------------------------------------------------------------------------

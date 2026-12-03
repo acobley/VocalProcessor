@@ -191,6 +191,11 @@ void Editor::refresh ()
 	if (mController == nullptr)
 		return;
 
+	// The preset the processor is playing, in case automation moved it
+	// without the host telling the controller. The answer lands before a
+	// later tick reads the values below.
+	mController->requestProgram ();
+
 	for (CControl* control : mControls)
 	{
 		if (control->isEditing ())

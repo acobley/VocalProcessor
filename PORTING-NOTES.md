@@ -110,6 +110,18 @@ Choices the design left open, and what was chosen:
   by up to 1/2.5. Tilt: an 800 Hz split, up to 12 dB of bass or treble
   before the shaper, the inverse after. Drive, Sag and Tilt do nothing
   while Drive is 0 dB and Bias 0 %.
+  **The curve runs at 4x with first-order ADAA** (added 2026-11-28 after
+  THE_LAB found a spur 6.7 dB under a 10 kHz tone). Up/down sampling is two
+  polyphase IIR half-bands per direction (`HalfBand` in DspBlocks.h, HIIR's
+  design formulae): 4 coefficients at transition 0.1 for 1x<->2x, 3 at 0.25
+  for 2x<->4x. Gain, bias and make-up are all applied at 4x, and the ADAA's
+  remembered argument is re-scaled when gain or bias moves, or every control
+  step would leave a tick. Cost, measured: aliasing below 16 kHz from
+  -16..+5 dB to -47..-90 dB re the loudest harmonic (Rectify and Fold worst);
+  what is left folds into 19-24 kHz from the half-band's transition band;
+  ~2.8 samples group delay at 1 kHz, 7 at 20 kHz; -0.47 dB at 20 kHz; about
+  110 ns/sample more CPU. Because of the delay the block fades in and out
+  over 5 ms instead of cutting (a cut steps ~2.7x the signal's own slope).
 - **Modulator**: AM gain is `1 - depth(1 - c)/2`, ring is
   `(1 - depth) + depth c`, morphed by AM-Ring. The frequency shifter is a
   Niemitalo 90-degree allpass pair.
@@ -122,7 +134,9 @@ Choices the design left open, and what was chosen:
   Fade selectivity adds two peaking cuts (up to -30 and -20 dB, Q 2.5) that
   drift from 300 Hz to 4.8 kHz on their own random at the fade rate, and
   dig deeper as the fade deepens. Dropouts are Poisson with 2 ms ramps;
-  fill is silence, noise (-20 dBFS white, so FM "picket fencing") or hold
+  fill is silence, noise (white, 6 dB under the RMS of the signal it replaces - a 1 ms / 60 ms
+  envelope frozen during the dropout - so FM "picket fencing"; it was a fixed
+  -20 dBFS until THE_LAB, 2026-11-28, showed it 35 dB over the hiss on silence) or hold
   (loops the last 20 ms). Wobble is a modulated delay,
   `A(1 - cos wt)` with `A = depth / (2 pi rate)`, so it is exactly zero at
   rest.
@@ -241,12 +255,29 @@ the card's figure.
   ever is, add `processContextRequirements.needTempo ()` in the processor's
   constructor (the comment marks the place) - otherwise the tempo reads
   120 in every host and the validator just prints "- None".
-- **No processor/controller messages.** None are needed yet. A message sent
-  from `process()` is discarded by the host's connection proxy; the note in
-  `VocalProcessorIDs.h` says what to do instead.
-- **No oversampling.** Hard, Fold and Rectify drive alias at high drive.
-  For a lo-fi effect it is mostly part of the sound; 2x oversampling round
-  the shaper is the fix if it is not.
+- **One processor/controller message pair: which preset is playing.**
+  Automating Preset reaches the processor, but many VST3 hosts never tell
+  the controller, so the panel's name stayed put (2026-11-29). The editor's
+  60 ms timer asks (`requestProgram`), the processor answers from
+  `notify()`, and the controller moves the name and knobs only when the
+  answer CHANGES - never a performEdit, so no automation is written. A
+  message sent from `process()` is discarded by the host's connection
+  proxy; see `VocalProcessorIDs.h`.
+- **Changing settings without clicks** (2026-11-29). A preset change is a
+  30 ms raised-cosine crossfade between two Dsps (`Engine` in
+  VocalProcessorDsp.h): the incoming preset is reset, warmed on the last
+  50 ms of input, and the old one plays on until the fade ends; a preset
+  asked for mid-fade waits for it. Gliding every parameter instead clicked
+  in 54 of 210 preset pairs (up to +24 dB); now the worst of the 210 is
+  +0.8 dB. Low/High Cut, Post Low/High Cut and Codec Rate never glide to or
+  from Off: going to Off the block holds its last setting and fades out over
+  5 ms (`BlockFade`), coming from Off it jumps to the setting and fades in
+  (these clicked +4 to +20 dB). Echo Time no longer glides - a gliding delay
+  is a pitch sweep (+23 dB) - it crossfades between two taps over 30 ms.
+  Low Cut Slope still resets its filter when moved on its own (+4 dB); in a
+  preset change the crossfade hides it.
+- **Only the Drive is oversampled.** The ring modulator, frequency shifter and
+  codec are not; the codec's aliasing is its point.
 - From the design's own list: no megaphone feedback howl, no station-bleed
   sidechain, no speaker impulse-response loader.
 - The talk gate's thresholds are fixed, not parameters.

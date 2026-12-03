@@ -28,6 +28,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <complex>
 #include <cstring>
 #include <set>
 #include <string>
@@ -624,6 +625,370 @@ static void testSquelch ()
 }
 
 //------------------------------------------------------------------------
+// Noise-filled dropouts follow the level they replace. THE_LAB, 2026-11-28:
+// a fixed -20 dBFS fill burst 35 dB over the hiss on an idle channel.
+//------------------------------------------------------------------------
+static void testDropoutFill ()
+{
+	std::printf ("-- dropout noise fill\n");
+	const double fs = 48000.0;
+	const auto make = [&] (Dsp& dsp) {
+		dsp.setSampleRate (fs);
+		setPlain (dsp, kDropouts, 5.0);
+		setPlain (dsp, kDropoutLength, 40.0);
+		setPlain (dsp, kDropoutFill, kFillNoise);
+		dsp.snapToTargets ();
+	};
+
+	// Silence in: a dropout has nothing to replace, so silence out.
+	{
+		Dsp dsp;
+		make (dsp);
+		Stereo in;
+		in.l.assign (static_cast<std::size_t> (3 * fs), 0.0f);
+		in.r = in.l;
+		const Stereo out = run (dsp, in);
+		CHECK (peakDb (out) < -200.0, "dropout fill on silence: peak %.1f dBFS", peakDb (out));
+	}
+
+	// A quiet -40 dBFS tone: the loudest 10 ms (inside dropouts) stays under it.
+	{
+		Dsp dsp;
+		make (dsp);
+		const int n = static_cast<int> (3 * fs);
+		Stereo in;
+		in.l.resize (static_cast<std::size_t> (n));
+		for (int i = 0; i < n; ++i)
+			in.l[static_cast<std::size_t> (i)] = static_cast<float> (0.01 * std::sin (2.0 * 3.141592653589793 * 1000.0 * i / fs));
+		in.r = in.l;
+		const Stereo out = run (dsp, in);
+		const double tone = rmsDb (in);
+		double worst = -300.0;
+		const int w = static_cast<int> (0.01 * fs);
+		for (int pos = w; pos + w <= n; pos += w)
+			worst = std::max (worst, rmsDb (out, pos, pos + w));
+		std::printf ("   tone %.1f dB, loudest 10 ms %.1f dB\n", tone, worst);
+		CHECK (worst < tone + 0.5, "dropout fill louder than the tone it replaces: %.1f dB", worst - tone);
+		CHECK (allFinite (out), "dropout fill: non-finite output");
+	}
+}
+
+//------------------------------------------------------------------------
+// Drive aliasing. THE_LAB, 2026-11-28: at 1x a hard curve folded a 10 kHz
+// tone's harmonics back to junk 6.7 dB under it. The curve now runs at 4x
+// with ADAA; whatever folds back below 16 kHz must sit 40 dB under the
+// loudest harmonic, for every curve. The old code read -16 to +5 dB.
+//------------------------------------------------------------------------
+static void fftInPlace (std::vector<std::complex<double>>& a)
+{
+	const std::size_t n = a.size ();
+	for (std::size_t i = 1, j = 0; i < n; ++i)
+	{
+		std::size_t bit = n >> 1;
+		for (; j & bit; bit >>= 1)
+			j ^= bit;
+		j ^= bit;
+		if (i < j)
+			std::swap (a[i], a[j]);
+	}
+	for (std::size_t len = 2; len <= n; len <<= 1)
+	{
+		const std::complex<double> w = std::polar (1.0, -2.0 * 3.141592653589793 / static_cast<double> (len));
+		for (std::size_t i = 0; i < n; i += len)
+		{
+			std::complex<double> wn (1.0);
+			for (std::size_t k = 0; k < len / 2; ++k)
+			{
+				const std::complex<double> u = a[i + k], v = a[i + k + len / 2] * wn;
+				a[i + k] = u + v;
+				a[i + k + len / 2] = u - v;
+				wn *= w;
+			}
+		}
+	}
+}
+
+static void testDriveAliasing ()
+{
+	std::printf ("-- drive aliasing (4x + ADAA)\n");
+	const double fs = 48000.0;
+	const int N = 32768;
+	const char* names[kNumCurves] = { "Soft", "Tube", "Hard", "Fold", "Rectify" };
+	for (int curve = 0; curve < kNumCurves; ++curve)
+	{
+		for (int bin : { 4301, 6827 })   // odd bins: ~6.3 and ~10 kHz
+		{
+			const double f0 = bin * fs / N;
+			Dsp dsp;
+			dsp.setSampleRate (fs);
+			setPlain (dsp, kDrive, 18.0);
+			setPlain (dsp, kBias, 15.0);
+			setPlain (dsp, kCurve, curve);
+			dsp.snapToTargets ();
+			Stereo in;
+			in.l.resize (static_cast<std::size_t> (2 * N));
+			for (int i = 0; i < 2 * N; ++i)
+				in.l[static_cast<std::size_t> (i)] = static_cast<float> (0.5 * std::sin (2.0 * 3.141592653589793 * f0 * i / fs));
+			in.r = in.l;
+			const Stereo out = run (dsp, in);
+			CHECK (allFinite (out), "%s drive: non-finite output", names[curve]);
+
+			std::vector<std::complex<double>> X (static_cast<std::size_t> (N));
+			for (int i = 0; i < N; ++i)
+				X[static_cast<std::size_t> (i)] = out.l[static_cast<std::size_t> (N + i)]
+				    * (0.5 - 0.5 * std::cos (2.0 * 3.141592653589793 * i / N));
+			fftInPlace (X);
+			double harmonic = 0.0, alias = 0.0;
+			for (int k = 8; k < N / 2; ++k)
+			{
+				const double f = k * fs / N;
+				const double m = std::abs (X[static_cast<std::size_t> (k)]);
+				if (std::fabs (f - std::round (f / f0) * f0) < 5.0 * fs / N)
+					harmonic = std::max (harmonic, m);
+				else if (f < 16000.0)
+					alias = std::max (alias, m);
+			}
+			const double db = 20.0 * std::log10 (alias / std::max (1e-30, harmonic) + 1e-30);
+			std::printf ("   %-8s %5.0f Hz: worst alias below 16 kHz %6.1f dB\n", names[curve], f0, db);
+			CHECK (db < -40.0, "%s drive at %.0f Hz aliases %.1f dB re the loudest harmonic", names[curve], f0, db);
+		}
+	}
+
+	// Switching Drive out fades over 5 ms: the oversampled path trails the
+	// dry one by ~2.7 samples, so a cut would step. No sample-to-sample
+	// move at the switch may exceed 1.5x the steady driven signal's own (a cut reads ~2.7x).
+	{
+		const int n = static_cast<int> (fs);
+		const int half = (n / 2 / 256) * 256;   // on a block boundary
+		Stereo in;
+		in.l.resize (static_cast<std::size_t> (n));
+		for (int i = 0; i < n; ++i)   // a zero crossing, the steepest point, at the switch
+			in.l[static_cast<std::size_t> (i)] = static_cast<float> (0.25 * std::sin (2.0 * 3.141592653589793 * 1000.0 * (i - half) / fs));
+		in.r = in.l;
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		setPlain (dsp, kDrive, 6.0);
+		dsp.snapToTargets ();
+		Stereo out;
+		out.l.assign (in.l.size (), 0.0f);
+		out.r.assign (in.r.size (), 0.0f);
+		for (int pos = 0; pos < n; pos += 256)
+		{
+			if (pos == half)
+			{
+				setPlain (dsp, kDrive, 0.0);
+				dsp.snapToTargets ();   // the worst case: no parameter glide
+			}
+			const int m = std::min (256, n - pos);
+			const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+			float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+			dsp.process (ip, 2, op, 2, m);
+		}
+		const auto step = [&] (int from, int to) {
+			double w = 0.0;
+			for (int i = from + 1; i < to; ++i)
+				w = std::max (w, std::fabs (double (out.l[static_cast<std::size_t> (i)]) - out.l[static_cast<std::size_t> (i - 1)]));
+			return w;
+		};
+		const double steady = step (half / 2, half), atSwitch = step (half - 1, half + static_cast<int> (0.02 * fs));
+		std::printf ("   drive out: steady step %.4f, at the switch %.4f\n", steady, atSwitch);
+		CHECK (atSwitch < 1.5 * steady, "switching drive out steps %.4f (steady %.4f)", atSwitch, steady);
+		CHECK (identical (in, out, half + static_cast<int> (0.05 * fs)), "drive out: not bit-identical after the fade");
+	}
+}
+
+//------------------------------------------------------------------------
+// Clicks when settings change. 2026-11-29: switching presets mid-note
+// clicked in 54 of 210 pairs (up to +24 dB); High Cut, Post High Cut and
+// Codec Rate clicked going to and from Off (+4 to +20 dB); Echo Time
+// crunched (+23 dB). A click here is the third difference's peak in the
+// 300 ms after the change, over the larger of its peaks in each steady
+// setting alone (both include their own noise and crackle).
+//------------------------------------------------------------------------
+static Stereo buzz (double fs, double seconds)
+{
+	// A 150 Hz buzz with 40 harmonics at 1/k: a voice's spectrum, steady.
+	const int n = static_cast<int> (seconds * fs);
+	std::vector<double> v (static_cast<std::size_t> (n));
+	double peak = 0.0;
+	for (int i = 0; i < n; ++i)
+	{
+		double x = 0.0;
+		for (int k = 1; k <= 40; ++k)
+			x += std::sin (2.0 * 3.141592653589793 * 150.0 * k * i / fs) / k;
+		v[static_cast<std::size_t> (i)] = x;
+		peak = std::max (peak, std::fabs (x));
+	}
+	Stereo s;
+	s.l.resize (static_cast<std::size_t> (n));
+	for (int i = 0; i < n; ++i)
+		s.l[static_cast<std::size_t> (i)] = static_cast<float> (0.25 * v[static_cast<std::size_t> (i)] / peak);
+	s.r = s.l;
+	return s;
+}
+
+static double thirdDiffPeak (const Stereo& y, int from, int to)
+{
+	double m = 0.0;
+	for (int i = std::max (from, 3); i < std::min (to, y.frames ()); ++i)
+	{
+		const std::size_t k = static_cast<std::size_t> (i);
+		m = std::max (m, std::fabs (double (y.l[k]) - 3.0 * y.l[k - 1] + 3.0 * y.l[k - 2] - y.l[k - 3]));
+	}
+	return m;
+}
+
+/** Render `in` through an Engine on preset `a`, switching to `b` (if >= 0)
+    at sample `at` (a multiple of `block`). */
+static Stereo renderPresets (const Stereo& in, int a, int b, int at, int block, double fadeMs = 30.0)
+{
+	Engine e;
+	e.setSampleRate (48000.0);
+	e.setCrossfadeMs (fadeMs);
+	double v[kNumParams];
+	factoryPresetValues (a, v);
+	e.changePreset (v);
+	Stereo out;
+	out.l.assign (in.l.size (), 0.0f);
+	out.r.assign (in.r.size (), 0.0f);
+	for (int pos = 0; pos < in.frames (); pos += block)
+	{
+		if (b >= 0 && pos == at)
+		{
+			factoryPresetValues (b, v);
+			e.changePreset (v);
+		}
+		const int n = std::min (block, in.frames () - pos);
+		const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+		float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+		e.process (ip, 2, op, 2, n);
+	}
+	return out;
+}
+
+static void testPresetCrossfade ()
+{
+	std::printf ("-- preset changes\n");
+	const double fs = 48000.0;
+	const Stereo in = buzz (fs, 3.0);
+	const int at = static_cast<int> (1.5 * fs) / 256 * 256;
+	const int count = factoryPresetCount ();
+	std::vector<double> steady (static_cast<std::size_t> (count));
+	for (int p = 0; p < count; ++p)
+		steady[static_cast<std::size_t> (p)] = thirdDiffPeak (renderPresets (in, p, -1, 0, 256), static_cast<int> (0.5 * fs), in.frames ());
+
+	// Each preset to the next, and to and from Clean: 42 switches.
+	const auto worstOver = [&] (double fadeMs, const char*& wa, const char*& wb) {
+		double worst = -300.0;
+		for (int a = 0; a < count; ++a)
+			for (int b : { (a + 1) % count, 0 })
+			{
+				if (a == b)
+					continue;
+				for (int dir = 0; dir < 2; ++dir)
+				{
+					const int x = dir ? b : a, y = dir ? a : b;
+					const Stereo out = renderPresets (in, x, y, at, 256, fadeMs);
+					const double ref = std::max (steady[static_cast<std::size_t> (x)], steady[static_cast<std::size_t> (y)]);
+					const double db = 20.0 * std::log10 (thirdDiffPeak (out, at, at + static_cast<int> (0.3 * fs)) / ref);
+					if (db > worst)
+					{
+						worst = db;
+						wa = factoryPresetName (x);
+						wb = factoryPresetName (y);
+					}
+				}
+			}
+		return worst;
+	};
+	const char *a = "", *b = "";
+	const double faded = worstOver (30.0, a, b);
+	std::printf ("   30 ms crossfade: worst %+.1f dB over steady (%s -> %s)\n", faded, a, b);
+	CHECK (faded < 6.0, "preset change clicks %+.1f dB (%s -> %s)", faded, a, b);
+	const double glided = worstOver (0.0, a, b);
+	std::printf ("   plain glide (negative control): worst %+.1f dB (%s -> %s)\n", glided, a, b);
+	CHECK (glided > 12.0, "negative control: the plain glide should click, read %+.1f dB", glided);
+
+	// The same switch at the same sample, in other block sizes: identical.
+	{
+		const Stereo ref = renderPresets (in, 2, 12, at, 256);
+		const Stereo small = renderPresets (in, 2, 12, at, 64);
+		CHECK (identical (ref, small), "preset crossfade depends on the block size");
+	}
+
+	// A preset every 7 ms for a second: no runaway, no NaN.
+	{
+		Engine e;
+		e.setSampleRate (fs);
+		Stereo out;
+		out.l.assign (in.l.size (), 0.0f);
+		out.r.assign (in.r.size (), 0.0f);
+		double v[kNumParams];
+		int p = 0;
+		for (int pos = 0; pos < in.frames (); pos += 336)
+		{
+			factoryPresetValues (p, v);
+			e.changePreset (v);
+			p = (p + 7) % count;
+			const int n = std::min (336, in.frames () - pos);
+			const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+			float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+			e.process (ip, 2, op, 2, n);
+		}
+		CHECK (allFinite (out), "rapid preset changes: non-finite output");
+		CHECK (peakDb (out) < 6.0, "rapid preset changes: peak %.1f dBFS", peakDb (out));
+	}
+}
+
+static void testOffEnds ()
+{
+	std::printf ("-- blocks switching at their Off end, and echo time\n");
+	const double fs = 48000.0;
+	const Stereo in = buzz (fs, 2.0);
+	const int at = static_cast<int> (fs) / 256 * 256;
+	struct Move { const char* name; ParamID id; double from, to; ParamID otherId; double other; };
+	const Move moves[] = {
+		{ "High Cut 3000 -> Off",      kHighCut,     3000.0,  20000.0, kInputGain, 0.0 },
+		{ "High Cut Off -> 3000",      kHighCut,     20000.0, 3000.0,  kInputGain, 0.0 },
+		{ "Post High Cut 3200 -> Off", kPostHighCut, 3200.0,  20000.0, kInputGain, 0.0 },
+		{ "Post High Cut Off -> 3200", kPostHighCut, 20000.0, 3200.0,  kInputGain, 0.0 },
+		{ "Low Cut 300 -> Off",        kLowCut,      300.0,   20.0,    kInputGain, 0.0 },
+		{ "Codec Rate 8000 -> Off",    kCodecRate,   8000.0,  48000.0, kInputGain, 0.0 },
+		{ "Codec Rate Off -> 8000",    kCodecRate,   48000.0, 8000.0,  kInputGain, 0.0 },
+		{ "Echo Time 200 -> 100",      kEchoTime,    200.0,   100.0,   kEchoLevel, -6.0 },
+	};
+	for (const Move& m : moves)
+	{
+		const auto render = [&] (double from, double to, bool change) {
+			Dsp dsp;
+			dsp.setSampleRate (fs);
+			setPlain (dsp, m.otherId, m.other);
+			setPlain (dsp, m.id, from);
+			dsp.snapToTargets ();
+			dsp.reset ();
+			Stereo out;
+			out.l.assign (in.l.size (), 0.0f);
+			out.r.assign (in.r.size (), 0.0f);
+			for (int pos = 0; pos < in.frames (); pos += 256)
+			{
+				if (change && pos == at)
+					setPlain (dsp, m.id, to);
+				const int n = std::min (256, in.frames () - pos);
+				const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+				float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+				dsp.process (ip, 2, op, 2, n);
+			}
+			return out;
+		};
+		const double ref = std::max (thirdDiffPeak (render (m.from, m.from, false), static_cast<int> (0.5 * fs), in.frames ()),
+		                             thirdDiffPeak (render (m.to, m.to, false), static_cast<int> (0.5 * fs), in.frames ()));
+		const double db = 20.0 * std::log10 (thirdDiffPeak (render (m.from, m.to, true), at, at + static_cast<int> (0.3 * fs)) / ref);
+		std::printf ("   %-26s %+5.1f dB over steady\n", m.name, db);
+		CHECK (db < 3.0, "%s clicks %+.1f dB", m.name, db);
+	}
+}
+
+//------------------------------------------------------------------------
 // The panel's layout: the only way to check it without opening a host.
 //------------------------------------------------------------------------
 static bool inside (const Layout::Box& b, const Layout::Rect& r)
@@ -743,6 +1108,10 @@ int main ()
 	testRobustness ();
 	testLpc ();
 	testSquelch ();
+	testDropoutFill ();
+	testDriveAliasing ();
+	testOffEnds ();
+	testPresetCrossfade ();
 	testPresets ();
 	testLayout ();
 	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
