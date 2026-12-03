@@ -549,10 +549,10 @@ it, silently. This is the last cheap moment to be sure.
 
   (`-fdebug-prefix-map` will *not* do this — it rewrites debug info and leaves
   `__FILE__` alone.)
-* **The licence starts binding other people.** VocalProcessor has no
-  `LICENSE` yet, and `build-installer.sh` refuses to build without one, since
-  the installer's licence pane shows it. Worth a decision before the first
-  download rather than after.
+* **The licence starts binding other people.** VocalProcessor is GPL v3 or
+  later (`LICENSE`, chosen 2026-12-03), which the installer's licence pane
+  shows. Anyone who gets the binary is entitled to the source, which the
+  public repository covers.
 
 ## If it fails on someone else's Mac
 

@@ -2,7 +2,8 @@
 
 Puts a voice through a device - telephone, mobile phone, loud hailer, AM,
 ham and police radio, old TV and radio, and more - for macOS, as a **VST3**
-and an **Audio Unit** effect.
+and an **Audio Unit** effect. Free software under the GNU GPL, version 3 or
+later.
 
 ## What it is
 
@@ -59,5 +60,5 @@ SHA-256: <paste from: shasum -a 256 VocalProcessor-1.0.0.0.pkg>
 
 ---
 
-Copyright 2026 A. E. Cobley.
+Copyright 2026 A. E. Cobley. GNU GPL v3 or later; see `LICENSE`.
 VST is a registered trademark of Steinberg Media Technologies GmbH.
