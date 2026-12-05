@@ -311,6 +311,9 @@ void Knob::draw (CDrawContext* context)
 {
 	const CRect r = getViewSize ();
 	context->setDrawMode (kAntiAliasing | kNonIntegralMode);
+	const float alpha = context->getGlobalAlpha ();
+	if (mDimmed)
+		context->setGlobalAlpha (alpha * 0.3f);
 
 	const double v = std::clamp (static_cast<double> (getValueNormalized ()), 0.0, 1.0);
 	const CPoint centre (r.left + r.getWidth () / 2., r.top + 4. + mDiameter / 2.);
@@ -381,6 +384,7 @@ void Knob::draw (CDrawContext* context)
 		drawLettering (context, mLabel, Layout::kTextLabel, Palette::kInk, centre.x,
 		               textTop + Layout::kKnobValueH + Layout::kKnobLabelH / 2., Align::Centre);
 
+	context->setGlobalAlpha (alpha);
 	setDirty (false);
 }
 

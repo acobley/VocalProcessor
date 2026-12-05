@@ -113,6 +113,10 @@ public:
 	/** Set by whoever hands kernels to the audio thread. */
 	std::uint64_t generation = 0;
 
+	/** The kernel's gain (channels' power averaged) at f Hz, from a table
+	    made at build time - cheap enough for a control-rate step. */
+	double magnitudeAt (double f) const;
+
 	/** The resampled, normalised taps of channel c (for the tests). */
 	const std::vector<double>& taps (int c) const { return mTaps[c < mChannels ? c : 0]; }
 
@@ -127,6 +131,7 @@ private:
 	double mFs = 0.0;
 	int mChannels = 0, mLength = 0;
 	std::vector<double> mTaps[2];
+	std::vector<double> mMagnitude;   // at kMagPoints log-spaced, kMagLow..kMagHigh
 	Level mLevel[2][2];   // [channel][small, large]
 	Fft mFftSmall, mFftLarge;
 };

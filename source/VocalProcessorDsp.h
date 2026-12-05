@@ -165,6 +165,13 @@ private:
 	// whenever it starts from Off.
 	bool mHowlOn = false, mHowlRunning = false;
 	double mHowlDelay = 1.0;
+	/** The speaker is inside the howl loop, so the loop is scaled by the
+	    largest gain that band and speaker make together anywhere: then
+	    Howl means the same with any speaker, a quiet loop still dies, and
+	    a speaker weak at the pitch is made up (by at most 18 dB). */
+	double mHowlNorm = 1.0;
+	void updateHowlNorm ();
+	double mHowlKey[11] = { -1.0 };
 	EnvelopeFollower mHowlEnv;
 	bool mPostLowOn = false, mPostHighOn = false, mEchoOn = false, mRoomOn = false;
 	int mLowSlope = 1, mHighSlope = 1;

@@ -305,6 +305,14 @@ void Editor::updateIrPanel ()
 		return;
 	const bool active = static_cast<int> (kParams[kSpeakerType].toPlain (mController->getParamNormalized (kSpeakerType)) + 0.5) == kSpeakerIr;
 	mIrPanel->setActive (active);
+	// The modelled speaker's own knobs do nothing while an IR plays.
+	for (CControl* control : mControls)
+	{
+		const ParamID id = static_cast<ParamID> (control->getTag ());
+		if (id == kSpeakerSize || id == kSpeakerBox || id == kSpeakerModes)
+			if (auto* knob = dynamic_cast<Panel::Knob*> (control))
+				knob->setDimmed (active && ! mController->irSource ().empty ());
+	}
 	const std::string& error = mController->irError ();
 	mIrPanel->setName (! error.empty () ? error : irDisplayName (mController->irSource ()));
 }

@@ -1496,6 +1496,69 @@ static void testSpeakerIr ()
 		}
 	}
 
+	// The howl goes round through the speaker, model or IR: it still howls
+	// at every pitch (an IR weak there is made up), stays bounded, and
+	// dies once the voice stops - the loop is scaled by the speaker's
+	// largest gain, horn comb included.
+	{
+		IrSource radio, horn;
+		std::string err;
+		readIrFile (bundledIr ("Transistor Radio"), radio, err);
+		readIrFile (bundledIr ("PA Horn"), horn, err);
+		IrKernel kr, kh;
+		kr.build (radio, fs);
+		kh.build (horn, fs);
+		const Stereo in = voiceSignal (fs, 2.4, 1.0, true);
+		const int voiceEnd = static_cast<int> (2.4 * fs);
+		const double gain = -24.0 - rmsDb (in, 0, voiceEnd);
+		struct Case { const char* name; int type; const IrKernel* k; double hornFb; };
+		const Case cases[] = {
+			{ "model",            kSpeakerModel, &kr, 0.0 },
+			{ "model, horn 90 %", kSpeakerModel, &kr, 90.0 },
+			{ "Transistor Radio", kSpeakerIr,    &kr, 0.0 },
+			{ "PA Horn",          kSpeakerIr,    &kh, 0.0 },
+			{ "PA Horn, horn 90 %", kSpeakerIr,  &kh, 90.0 },
+		};
+		for (const Case& cs : cases)
+			for (double pitch : { 500.0, 1500.0, 3500.0 })
+			{
+				const auto render = [&] (double howl) {
+					Dsp dsp;
+					dsp.setSampleRate (fs);
+					setPlain (dsp, kInputGain, gain);
+					setPlain (dsp, kSpeakerAmount, 100);
+					setPlain (dsp, kSpeakerSize, 8);
+					setPlain (dsp, kSpeakerType, cs.type);
+					setPlain (dsp, kHornLength, cs.hornFb > 0.0 ? 40.0 : 0.0);
+					setPlain (dsp, kHornFeedback, cs.hornFb);
+					setPlain (dsp, kHowl, howl);
+					setPlain (dsp, kHowlPitch, pitch);
+					dsp.setIr (cs.k);
+					dsp.snapToTargets ();
+					dsp.reset ();
+					return run (dsp, in, 256);
+				};
+				const Stereo dry = render (0.0), wet = render (100.0);
+				Stereo ring = wet;
+				for (std::size_t i = 0; i < ring.l.size (); ++i)
+				{
+					ring.l[i] -= dry.l[i];
+					ring.r[i] -= dry.r[i];
+				}
+				const double howlDb = rmsDb (ring, 0, voiceEnd) - rmsDb (dry, 0, voiceEnd);
+				const double tail = peakDb (wet, voiceEnd + static_cast<int> (0.5 * fs));
+				const double peak = peakDb (wet);
+				if (pitch == 1500.0 || howlDb < 0.0)
+					std::printf ("   howl through %-18s %4.0f Hz: ring %+5.1f dB on the voice, ring peak %5.1f dBFS, %6.1f dBFS 0.5 s after\n",
+					             cs.name, pitch, howlDb, peakDb (ring), tail);
+				CHECK (allFinite (wet), "howl through %s at %.0f Hz: not finite", cs.name, pitch);
+				CHECK (howlDb > 0.0, "howl through %s at %.0f Hz: only %+.1f dB - no howl", cs.name, pitch, howlDb);
+				CHECK (peak < 3.0, "howl through %s at %.0f Hz: output peaks %.1f dBFS", cs.name, pitch, peak);
+				CHECK (peakDb (ring) < -2.0, "howl through %s at %.0f Hz: the howl itself peaks %.1f dBFS", cs.name, pitch, peakDb (ring));
+				CHECK (tail < -80.0, "howl through %s at %.0f Hz: still %.1f dBFS 0.5 s after the voice", cs.name, pitch, tail);
+			}
+	}
+
 	// The IR's screen and button sit in the SPEAKER, clear of its controls.
 	{
 		using namespace Layout;

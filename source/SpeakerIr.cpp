@@ -16,6 +16,8 @@ namespace VocalProcessor {
 namespace {
 
 constexpr double kPiIr = 3.14159265358979323846;
+constexpr int kMagPoints = 256;                   // IrKernel::magnitudeAt's table
+constexpr double kMagLow = 40.0, kMagHigh = 20000.0;
 
 /** The longest kernel, in taps, at rate fs - the convolver is sized by it
     and the kernel is cut to it, so the two always agree. */
@@ -592,6 +594,16 @@ void IrKernel::build (const IrSource& src, double fs)
 
 	mChannels = channels;
 	mLength = length;
+	mMagnitude.assign (kMagPoints, 0.0);
+	for (int i = 0; i < kMagPoints; ++i)
+	{
+		const double f = kMagLow * std::pow (kMagHigh / kMagLow, i / double (kMagPoints - 1));
+		double p = 0.0;
+		if (f < 0.5 * fs)
+			for (int c = 0; c < channels; ++c)
+				p += std::norm (responseAt (inter.data (), length, channels, c, fs, f));
+		mMagnitude[static_cast<std::size_t> (i)] = std::sqrt (p / channels) * scale;
+	}
 	for (int c = 0; c < channels; ++c)
 	{
 		mTaps[c] = taps[c];
@@ -622,6 +634,17 @@ void IrKernel::build (const IrSource& src, double fs)
 			}
 		}
 	}
+}
+
+double IrKernel::magnitudeAt (double f) const
+{
+	if (mMagnitude.empty ())
+		return 0.0;
+	const double t = std::log (std::max (kMagLow, std::min (kMagHigh, f)) / kMagLow) / std::log (kMagHigh / kMagLow)
+	                 * (kMagPoints - 1);
+	const int i = std::min (kMagPoints - 2, static_cast<int> (t));
+	const double u = t - i;
+	return mMagnitude[static_cast<std::size_t> (i)] * (1.0 - u) + mMagnitude[static_cast<std::size_t> (i + 1)] * u;
 }
 
 //------------------------------------------------------------------------

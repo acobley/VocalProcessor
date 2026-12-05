@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <complex>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
@@ -702,6 +703,9 @@ void Dsp::updateCoefficients ()
 		const double periods = std::max (1.0, std::floor (kHowlLoopMs * 0.001 * f + 0.5));
 		mHowlDelay = periods * fs / f;
 	}
+
+	if (mHowlOn)
+		updateHowlNorm ();
 
 	// Post-filter.
 	if (changed ({ kPostLowCut, kPostHighCut }))
@@ -1529,9 +1533,11 @@ void Dsp::process (const float* const* in, int inChannels,
 				x[1] += nr;
 			}
 
-			// Feedback howl: the speaker's input comes round again, late,
-			// through the band at the pitch, at a gain the voice pushes up,
-			// and limited inside the loop.
+			// Feedback howl: the SPEAKER'S OUTPUT (pushed below, after the
+			// speaker) comes round again to its input, late, through the
+			// band at the pitch, at a gain the voice pushes up, and limited
+			// inside the loop. The speaker - model or IR - is in the loop,
+			// so its own peaks help pick the note, as a real horn's do.
 			if (mHowlOn)
 			{
 				if (! mHowlRunning)
@@ -1543,16 +1549,18 @@ void Dsp::process (const float* const* in, int inChannels,
 				}
 				const double voice = mHowlEnv.process (std::max (std::fabs (x[0]), std::fabs (x[1])));
 				const double push = std::min (1.0, voice / kHowlVoiceRef);
-				const double g = howlRoot * (kHowlQuiet + kHowlPush * push);
+				const double g = howlRoot * (kHowlQuiet + kHowlPush * push) * mHowlNorm;
 				for (int c = 0; c < 2; ++c)
 				{
 					Channel& ch = mCh[static_cast<std::size_t> (c)];
 					// read (d) is d samples before the last push: d - 1
 					// before this sample is the loop's D samples ago.
 					const double back = ch.howlBand.process (ch.howl.read (mHowlDelay - 1.0));
-					const double ring = kHowlCeiling * std::tanh (g * back / kHowlCeiling);
+					// The ceiling comes down by the speaker's gain at its
+					// peak, so the howl leaves the speaker under -6 dBFS too.
+					const double ceiling = kHowlCeiling * std::min (1.0, mHowlNorm);
+					const double ring = ceiling * std::tanh (g * back / ceiling);
 					x[c] += ring;
-					ch.howl.push (x[c]);
 				}
 			}
 			else
@@ -1560,7 +1568,11 @@ void Dsp::process (const float* const* in, int inChannels,
 			if (! mSpeakerOn)
 				mIrRunning = false;
 
-			// Speaker.
+			// Speaker. The howl's return is tapped after the cone (model or
+			// IR) and before the rattle and the horn: the horn's own
+			// resonances, fed back again, sustained a howl after the voice
+			// had gone, or smothered it.
+			double howlTap[2] = { x[0], x[1] };
 			if (mSpeakerOn)
 			{
 				// The IR stands in for the modelled cone and box, with a
@@ -1591,6 +1603,7 @@ void Dsp::process (const float* const* in, int inChannels,
 					s = ch.spkLow.process (s);
 					if (irRun)
 						s = mIrFade.mix (s, ch.ir.process (*mIr, c, x[c]));
+					howlTap[c] = x[c] + spkAmt * (s - x[c]);
 					if (rattle > 0.0)
 					{
 						// Cone break-up: noise riding on whatever exceeds a
@@ -1608,6 +1621,11 @@ void Dsp::process (const float* const* in, int inChannels,
 					x[c] += spkAmt * (s - x[c]);
 				}
 			}
+
+			// The howl loop's return: what the speaker's cone puts out.
+			if (mHowlOn)
+				for (int c = 0; c < 2; ++c)
+					mCh[static_cast<std::size_t> (c)].howl.push (howlTap[c]);
 
 			// Post-filter.
 			const bool postLowRun = mPostLowOn && mPostLowFade.running (mPostLowWant);
@@ -1740,6 +1758,57 @@ void Dsp::process (const float* const* in, int inChannels,
 		}
 		pos += n;
 	}
+}
+
+//------------------------------------------------------------------------
+// The howl loop's gain through the speaker: the band at the pitch times
+// the speaker (model or IR, and its Amount), at its largest over
+// 150 Hz - 8 kHz. The rattle and the horn are outside the loop (see the
+// speaker in process()).
+// Recomputed only when something it depends on moved.
+//------------------------------------------------------------------------
+void Dsp::updateHowlNorm ()
+{
+	const double amt = sm (kSpeakerAmount);
+	const bool irOn = mSpeakerOn && usableIr (mIr) && (mIrWant || mIrFade.gain > 0.0);
+	const bool fading = irOn && mIrFade.gain < 1.0;
+	const double key[] = { sm (kHowlPitch), amt, sm (kSpeakerSize), sm (kSpeakerBox), sm (kSpeakerModes),
+	                       mSpeakerOn ? 1.0 : 0.0, 0.0, irOn ? 1.0 : 0.0, fading ? 1.0 : 0.0,
+	                       static_cast<double> (reinterpret_cast<std::uintptr_t> (mIr)), mFs };
+	constexpr int kKeys = sizeof (key) / sizeof (key[0]);
+	static_assert (kKeys == 11, "the key's length");
+	if (std::equal (key, key + kKeys, mHowlKey) && ! mForceCoeffs)
+		return;
+	std::copy (key, key + kKeys, mHowlKey);
+
+	const double fs = mFs;
+	const Channel& ch = mCh[0];
+	const double pitch = sm (kHowlPitch);
+	double worst = 0.0;
+	constexpr int kPoints = 96;
+	for (int i = 0; i <= kPoints; ++i)
+	{
+		const double f = (i == kPoints) ? pitch : 150.0 * std::pow (8000.0 / 150.0, i / double (kPoints - 1));
+		if (f >= 0.45 * fs)
+			continue;
+		const double band = std::abs (ch.howlBand.response (fs, f));
+		double spk = 1.0;
+		if (mSpeakerOn)
+		{
+			std::complex<double> m = ch.spkHigh.response (fs, f) * ch.spkBox.response (fs, f) * ch.spkLow.response (fs, f);
+			if (sm (kSpeakerModes) > 0.0)
+				m *= ch.spkMode[0].response (fs, f) * ch.spkMode[1].response (fs, f);
+			double s = std::abs (m);
+			if (irOn)
+			{
+				const double ir = mIr->magnitudeAt (f);
+				s = fading ? std::max (s, ir) : ir;
+			}
+			spk = (1.0 - amt) + amt * s;
+		}
+		worst = std::max (worst, band * spk);
+	}
+	mHowlNorm = 1.0 / std::max (worst, 0.125);
 }
 
 //------------------------------------------------------------------------

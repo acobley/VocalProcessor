@@ -92,6 +92,9 @@ public:
 
 	void setLabel (const std::string& label) { mLabel = upper (label); }
 	void setFormatter (std::function<std::string (float)> formatter) { mFormatter = std::move (formatter); }
+	/** Drawn faint: the knob still works, but does nothing in this mode
+	    (the modelled speaker's knobs while an IR plays). */
+	void setDimmed (bool dimmed) { if (dimmed != mDimmed) { mDimmed = dimmed; invalid (); } }
 
 	void draw (VSTGUI::CDrawContext* context) override;
 	void onMouseDownEvent (VSTGUI::MouseDownEvent& event) override;
@@ -109,6 +112,7 @@ private:
 	bool mBipolar;
 	std::string mLabel;
 	std::function<std::string (float)> mFormatter;
+	bool mDimmed = false;
 	bool mDragging = false;
 	VSTGUI::CCoord mLastY = 0.;
 };

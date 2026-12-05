@@ -148,13 +148,19 @@ Choices the design left open, and what was chosen:
   ms) then the squelch tail. "Start and end" plays the beep at the pitch on
   open and at 2475/2525 of it on close, which is Quindar's spacing.
   Whistle keying is a random morse generator at a 70 ms dit.
-- **Feedback howl** (added 5 Dec 2026, ids 73-74): the speaker's input
-  comes round again about 6 ms later (rounded to whole periods of Howl
+- **Feedback howl** (added 5 Dec 2026, ids 73-74): the speaker's cone
+  output (model or IR, by Amount; before the rattle and the horn, whose
+  resonances fed back sustained or smothered it) comes round to the
+  speaker's input about 6 ms later (rounded to whole periods of Howl
   Pitch, 500 Hz-4 kHz), through a Q 4 band at the pitch. The loop gain is
   sqrt(Howl) x (0.75 + 0.6 x voice), voice being the level at the speaker
   (10/120 ms follower, full at -22 dBFS): loud words tip it past 1 from
-  Howl 55 %, and it dies in about a quarter second when they stop. A tanh
-  limiter inside the loop holds the ring under -6 dBFS. Off by default and
+  Howl 55 %, and it dies in about a quarter second when they stop. The
+  loop is divided by the largest gain band x speaker reach over
+  150 Hz-8 kHz (so the speaker's peaks steer the note, a quiet loop
+  still dies, and a speaker weak at the pitch is made up by up to
+  18 dB). A tanh limiter inside the loop holds the ring under -6 dBFS
+  at the speaker's input; the speaker can lift it by up to ~3 dB. Off by default and
   in every preset; cleared when it starts from Off and when fully
   bypassed. Tested by `testHowl` at 44.1-192 kHz.
 - **Speaker IR** (added 5 Dec 2026, id 75 Speaker Type: Model / IR;
@@ -173,7 +179,8 @@ Choices the design left open, and what was chosen:
   <-> IR, and swapping IRs while heard, fade through the model over 5 ms
   each way. Two modelled IRs ship in `resource/speaker-irs/` (made by
   `tools/make-speaker-irs.cpp`). The response screen shows the IR's
-  response when Type is IR. Tested by `testSpeakerIr`.
+  response when Type is IR; Size, Box and Modes are dimmed while an IR
+  plays. Tested by `testSpeakerIr`.
 - **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
   with Box; box colour a peak at `5000 / size` Hz, up to +9 dB; top end a
   low pass at `9000 (10 / size)^0.4` Hz. Modes add two peaks at
