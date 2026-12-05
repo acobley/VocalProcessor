@@ -556,7 +556,7 @@ static void testPresets ()
 {
 	std::printf ("-- factory presets\n");
 	const int count = factoryPresetCount ();
-	CHECK (count == 15, "preset count %d", count);
+	CHECK (count == 16, "preset count %d", count);
 	std::set<std::string> names;
 	for (int p = 0; p < count; ++p)
 	{

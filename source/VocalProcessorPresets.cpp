@@ -217,6 +217,20 @@ const PresetValue kBankRobot[] = {
 	{ kOutputTrim, 2.0 },
 };
 
+// A studio desk with tea in it. The low end has shorted out (a steep cut
+// at 250 Hz), the wet op-amps clip lopsided, a corroded contact crackles
+// in time with the signal (Noise Follow) and drops out for a moment now
+// and then, and the earth is lifting, so it hums. The top end still works.
+const PresetValue kBrokenDesk[] = {
+	{ kLowCut, 250 }, { kLowCutSlope, S24 }, { kCornerResonance, 30 },
+	{ kHonkFreq, 2500 }, { kHonkGain, 3 }, { kHonkQ, 1.0 },
+	{ kCurve, HARD }, { kDrive, 10 }, { kBias, 35 }, { kDriveSag, 30 },
+	{ kDropouts, 0.6 }, { kDropoutLength, 15 }, { kDropoutFill, kFillSilence },
+	{ kCrackleDensity, 14 }, { kCrackleLevel, -30 }, { kNoiseFollow, 80 },
+	{ kHumLevel, -58 }, { kHumMains, kMains50 }, { kHumBuzz, 40 }, { kHissLevel, -64 },
+	{ kOutputTrim, -1.7 },
+};
+
 const Preset kPresets[] = {
 	VP_PRESET ("Clean", kClean),
 	VP_PRESET ("Telephone Line", kTelephone),
@@ -233,6 +247,7 @@ const Preset kPresets[] = {
 	VP_PRESET ("Ring-Mod Robot", kRingRobot),
 	VP_PRESET ("Drive-Thru Intercom", kDriveThru),
 	VP_PRESET ("Channel Vocoder Robot", kBankRobot),
+	VP_PRESET ("Broken Mixing Desk", kBrokenDesk),
 };
 
 constexpr int kPresetCount = static_cast<int> (sizeof (kPresets) / sizeof (kPresets[0]));
