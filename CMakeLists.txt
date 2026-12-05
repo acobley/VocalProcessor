@@ -22,6 +22,13 @@
 #
 # On macOS with the Xcode generator an Audio Unit (AUv2) wrapper is built
 # alongside the VST3. Turn it off with -DPORT_BUILD_AU=OFF.
+#
+# On Windows (Visual Studio 2022, x64):
+#     setup-vs.bat
+#     cmake --build build --config Release
+# The VST3 lands in build/VST3/Release/<Name>.vst3 - copy the whole folder to
+# C:\Program Files\Common Files\VST3. See the Windows section of
+# PORTING-NOTES.md for why the options in the WINDOWS block below are set.
 #-----------------------------------------------------------------------------
 
 cmake_minimum_required(VERSION 3.25.0)
@@ -57,7 +64,7 @@ endif()
 # loses it.
 #-----------------------------------------------------------------------------
 set(PLUGIN_NAME         "VocalProcessor")
-set(PLUGIN_VERSION      "1.0.0.0")
+set(PLUGIN_VERSION      "1.0.1.0")
 set(PLUGIN_DESCRIPTION  "VocalProcessor - telephone, radio, loud hailer and other voice-through-a-device effects")
 set(PLUGIN_COMPANY      "AE Cobley")   # no full stops; the same as the AU name's maker - see au-info.plist
 set(PLUGIN_BUNDLE_ID    "audio.vocalprocessor.vst3")
@@ -67,6 +74,14 @@ project(${PLUGIN_NAME}
     VERSION ${PLUGIN_VERSION}
     DESCRIPTION "${PLUGIN_DESCRIPTION}"
 )
+
+# The SDK's own project() call enables Objective-C++ (for VSTGUI and the Mac
+# glue), but only in its subdirectory's scope. The Xcode generator does not
+# mind; the Makefile and Ninja generators - which CI uses - then fail at
+# generate time with "Missing variable is: CMAKE_OBJCXX_COMPILE_OBJECT".
+if(APPLE)
+    enable_language(OBJC OBJCXX)
+endif()
 
 #-----------------------------------------------------------------------------
 # Locate (or fetch) the VST3 SDK
@@ -290,7 +305,9 @@ endif()
 # an older toolchain, and this is cosmetic. Only a fresh configure picks it up.
 #-----------------------------------------------------------------------------
 include(CheckCXXCompilerFlag)
-check_cxx_compiler_flag("-ffile-prefix-map=/a=b" PORT_HAVE_FILE_PREFIX_MAP)
+if(NOT MSVC)   # MSVC has no such flag; /d1trimfile is undocumented - not worth it
+    check_cxx_compiler_flag("-ffile-prefix-map=/a=b" PORT_HAVE_FILE_PREFIX_MAP)
+endif()
 
 if(PORT_HAVE_FILE_PREFIX_MAP)
     add_compile_options(
@@ -307,7 +324,37 @@ endif()
 set(SMTG_ENABLE_VST3_HOSTING_EXAMPLES 0 CACHE BOOL "" FORCE)
 set(SMTG_ENABLE_VST3_PLUGIN_EXAMPLES  0 CACHE BOOL "" FORCE)
 set(SMTG_ENABLE_VSTGUI_SUPPORT        1 CACHE BOOL "" FORCE)
-set(SMTG_CREATE_PLUGIN_LINK           1 CACHE BOOL "" FORCE)
+
+#-----------------------------------------------------------------------------
+# WINDOWS
+#
+# * Static C++ runtime (/MT). Without it the plug-in needs the Visual C++
+#   Redistributable, and on a PC that lacks it the DAW silently fails to load
+#   the plug-in - no error, it simply is not in the list.
+# * No plug-in link. The SDK's post-build step symlinks the bundle into
+#   C:\Program Files\Common Files\VST3, which needs administrator rights and
+#   fails an ordinary build. Install by copying the folder instead.
+# * No /arch:AVX2 (or anything like it) anywhere. MSVC's default x64 baseline
+#   is SSE2, which every 64-bit PC has; an AVX build crashes on an old CPU.
+#-----------------------------------------------------------------------------
+# PORT_PLUGIN_LINK: link the built bundle into the system's VST3 folder after
+# each build (the SDK's SMTG_CREATE_PLUGIN_LINK). Default on for the Mac, off
+# on Windows. Turn it off for a throwaway build on the Mac, or it repoints
+# ~/Library/Audio/Plug-Ins/VST3/<Name>.vst3 at that build.
+if(WIN32)
+    option(PORT_PLUGIN_LINK "Link the built .vst3 into the system VST3 folder" OFF)
+else()
+    option(PORT_PLUGIN_LINK "Link the built .vst3 into the system VST3 folder" ON)
+endif()
+set(SMTG_CREATE_PLUGIN_LINK ${PORT_PLUGIN_LINK} CACHE BOOL "" FORCE)
+
+if(WIN32)
+    set(SMTG_USE_STATIC_CRT     ON CACHE BOOL "" FORCE)
+    # The SDK's option only adds /MT through add_compile_options; say the same
+    # thing through CMake's own setting (CMP0091), so CMake's default /MD never
+    # competes with it and every target - SDK, VSTGUI, plug-in, tests - agrees.
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 set(SMTG_VSTGUI_ROOT "${VST3_SDK_ROOT}")
 
@@ -371,6 +418,27 @@ add_custom_command(TARGET ${PLUGIN_NAME} PRE_BUILD
     VERBATIM)
 
 target_compile_features(${PLUGIN_NAME} PUBLIC cxx_std_17)
+
+# KEEP NaN AND INFINITY REAL. Under the Xcode generator the SDK compiles every
+# target with -ffast-math (SMTG_PlatformToolset.cmake), which includes
+# -ffinite-math-only: the compiler may assume NaN and infinity never occur and
+# fold std::isfinite() - and even a hand-written exponent-bits test - to true.
+# Every NaN guard in the DSP then vanishes. Measured on arm64 at -O3: a NaN
+# input sample came out of the default patch as NaN instead of silence (the
+# x86_64 slice happened to keep it). The rest of fast-math is left alone.
+# Makefile and Ninja builds on the Mac get no fast-math, which is why only the
+# Xcode build showed it. PORT_FINITE_MATH_FLAGS is applied to the tests too,
+# so ctest checks the code as the plug-in compiles it.
+#
+# MSVC has no finer switch than the whole model: the SDK sets /fp:fast for
+# every target on Windows, and /fp:precise on ours puts NaN semantics back
+# (MSVC warns D9025 that it overrides /fp:fast; that is the point).
+if(MSVC)
+    set(PORT_FINITE_MATH_FLAGS /fp:precise)
+else()
+    set(PORT_FINITE_MATH_FLAGS -fno-finite-math-only)
+endif()
+target_compile_options(${PLUGIN_NAME} PRIVATE ${PORT_FINITE_MATH_FLAGS})
 target_include_directories(${PLUGIN_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
 
 target_link_libraries(${PLUGIN_NAME}
@@ -405,8 +473,35 @@ if(SMTG_MAC)
 elseif(SMTG_WIN)
     if(MSVC)
         set_property(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR} PROPERTY VS_STARTUP_PROJECT ${PLUGIN_NAME})
+        # Read the sources as UTF-8 whatever the PC's code page.
+        target_compile_options(${PLUGIN_NAME} PRIVATE /utf-8)
     endif()
 endif(SMTG_MAC)
+
+#-----------------------------------------------------------------------------
+# SDK-free DSP tests, run by `ctest` on every platform (and by CI). The same
+# sources as tests/run-tests.sh; nothing here links the VST3 SDK.
+#     ctest --test-dir build -C Release --output-on-failure
+#-----------------------------------------------------------------------------
+option(PORT_BUILD_TESTS "Build the SDK-free DSP tests" ON)
+if(PORT_BUILD_TESTS)
+    enable_testing()
+    add_executable(${PLUGIN_NAME}Tests
+        source/VocalProcessorDsp.cpp
+        source/VocalProcessorParams.cpp
+        source/VocalProcessorPresets.cpp
+        source/SpeechVocoder.cpp
+        source/VoiceDetector.cpp
+        tests/DspTests.cpp
+    )
+    target_compile_features(${PLUGIN_NAME}Tests PRIVATE cxx_std_17)
+    target_include_directories(${PLUGIN_NAME}Tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
+    target_compile_options(${PLUGIN_NAME}Tests PRIVATE ${PORT_FINITE_MATH_FLAGS})
+    if(MSVC)
+        target_compile_options(${PLUGIN_NAME}Tests PRIVATE /utf-8)
+    endif()
+    add_test(NAME ${PLUGIN_NAME}DspTests COMMAND ${PLUGIN_NAME}Tests)
+endif()
 
 #-----------------------------------------------------------------------------
 # The Audio Unit target

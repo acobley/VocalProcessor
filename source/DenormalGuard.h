@@ -25,6 +25,9 @@
 #if defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__)
 #include <xmmintrin.h>
 #define VP_FTZ_X86 1
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>   // _ReadWriteBarrier
+#endif
 #elif defined(__aarch64__) && (defined(__GNUC__) || defined(__clang__))
 #define VP_FTZ_ARM64 1
 #endif
@@ -84,6 +87,8 @@ private:
 	{
 #if defined(__GNUC__) || defined(__clang__)
 		asm volatile ("" : : : "memory");
+#elif defined(_MSC_VER)
+		_ReadWriteBarrier ();   // MSVC has no inline asm on x64; same effect
 #endif
 	}
 

@@ -212,8 +212,12 @@ Dsp::Dsp ()
 		const ParamDef& d = kParams[id];
 		mSmooth[id].snap (d.plainToInternal (d.plainDefault));
 		mSpan[id] = std::max (1e-9, std::fabs (d.internalMax - d.internalMin));
-		// NaN, so the first look at every block computes its coefficients.
-		mLast[id] = std::numeric_limits<double>::quiet_NaN ();
+		// A value no parameter can have, so the first look at every block
+		// computes its coefficients. NOT NaN: under fast-math (the SDK's
+		// /fp:fast on Windows) "x != NaN" may compile to false, and a block
+		// switched on from Off then never designed its filters - the codec's
+		// anti-alias filters stayed out and Off -> 8000 clicked +32 dB.
+		mLast[id] = std::numeric_limits<double>::lowest ();
 	}
 	setSampleRate (44100.0);
 }

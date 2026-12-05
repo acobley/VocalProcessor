@@ -1,0 +1,116 @@
+# Builds the VST3 on macOS and Windows and runs the SDK-free DSP tests on
+# both. The Windows job also signs the plug-in, builds an Inno Setup
+# installer and signs that, and uploads both as artifacts (Actions > the run
+# > Artifacts > VocalProcessor-windows-vst3 / -windows-installer). Mac
+# releases are still built, signed and notarised on the Mac with installer/.
+# Signing set-up: PORTING-NOTES.md section 12, "Windows installer".
+name: Build
+
+on:
+  push:
+    branches: [main, WindowsBuild]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # The SDK is cloned by CMakeLists.txt into external/vst3sdk on the first
+      # configure; cache it, keyed on the pinned tag.
+      - name: Cache VST3 SDK
+        uses: actions/cache@v4
+        with:
+          path: external/vst3sdk
+          # No restore-keys: a stale SDK from an older pin must never be reused.
+          key: vst3sdk-${{ runner.os }}-${{ hashFiles('CMakeLists.txt') }}
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      # ---- Windows: sign, package, installer --------------------------------
+      # Signing uses the SELF-SIGNED "AE Cobley" certificate (the WornVinyl
+      # one) kept in two repository secrets (Settings > Secrets and variables
+      # > Actions): WIN_CERT_PFX_BASE64 and WIN_CERT_PASSWORD. Without them -
+      # a fork, or before they are set - everything still builds, unsigned.
+      # Decided by a step, not an expression, so the answer is in the log
+      # (and a secret can't be read in `if:`).
+      - name: Check for signing certificate
+        if: runner.os == 'Windows'
+        id: cert
+        shell: bash
+        env:
+          CERT: ${{ secrets.WIN_CERT_PFX_BASE64 }}
+          PASS: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: |
+          if [ -n "$CERT" ] && [ -n "$PASS" ]; then
+            echo "have=true" >> "$GITHUB_OUTPUT"
+            echo "Signing certificate found (${#CERT} base64 characters): files will be signed."
+          else
+            echo "have=false" >> "$GITHUB_OUTPUT"
+            echo "No signing certificate (WIN_CERT_PFX_BASE64 empty: $([ -z "$CERT" ] && echo yes || echo no);" \
+                 "WIN_CERT_PASSWORD empty: $([ -z "$PASS" ] && echo yes || echo no)): building UNSIGNED."
+          fi
+
+      - name: Sign Windows plug-in
+        if: runner.os == 'Windows' && steps.cert.outputs.have == 'true'
+        shell: pwsh
+        env:
+          WIN_CERT_PFX_BASE64: ${{ secrets.WIN_CERT_PFX_BASE64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: installer/windows/sign.ps1 (Get-ChildItem build/VST3/Release/*.vst3/Contents/x86_64-win/*.vst3).FullName
+
+      - name: Upload Windows plug-in
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VocalProcessor-windows-vst3
+          path: build/VST3/Release/*.vst3
+          if-no-files-found: error
+
+      - name: Build Windows installer
+        if: runner.os == 'Windows'
+        id: installer
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path CMakeLists.txt -Pattern '^set\(PLUGIN_VERSION\s+"([^"]+)"').Matches[0].Groups[1].Value
+          if (-not $version) { throw 'PLUGIN_VERSION not found in CMakeLists.txt' }
+          # Inno Setup 6: on the runner image, or from Chocolatey if not.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress | Out-Null
+            if (-not (Test-Path $iscc)) { throw 'Inno Setup could not be installed' }
+          }
+          & $iscc /Qp "/DAppVersion=$version" installer/windows/VocalProcessor.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
+          $setup = "build/installer/VocalProcessor-$version-windows-setup.exe"
+          if (-not (Test-Path $setup)) { throw "no installer at $setup" }
+          "setup=$setup" >> $env:GITHUB_OUTPUT
+
+      - name: Sign Windows installer
+        if: runner.os == 'Windows' && steps.cert.outputs.have == 'true'
+        shell: pwsh
+        env:
+          WIN_CERT_PFX_BASE64: ${{ secrets.WIN_CERT_PFX_BASE64 }}
+          WIN_CERT_PASSWORD: ${{ secrets.WIN_CERT_PASSWORD }}
+        run: installer/windows/sign.ps1 ${{ steps.installer.outputs.setup }}
+
+      - name: Upload Windows installer
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: VocalProcessor-windows-installer
+          path: ${{ steps.installer.outputs.setup }}
+          if-no-files-found: error

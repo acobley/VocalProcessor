@@ -1,0 +1,11 @@
+# Line endings: keep the Mac's shell scripts LF and Windows' batch files CRLF
+# whichever machine checks them out.
+* text=auto
+*.sh   text eol=lf
+*.bat  text eol=crlf
+*.cmd  text eol=crlf
+*.png  binary
+*.bmp  binary
+*.wav  binary
+*.icns binary
+*.pkg  binary
