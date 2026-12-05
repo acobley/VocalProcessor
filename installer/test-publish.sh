@@ -47,10 +47,40 @@ cat > "$TMP/bin/shasum" <<'EOF'
 #!/bin/bash
 echo "${FAKE_SHA:-aaaabbbbccccddddeeeeffff00001111222233334444555566667777888899990}  pkg"
 EOF
+# gh, including the Actions half: `run list` names a run (FAKE_RUN_ID, empty
+# for none), `run watch` passes or fails it (FAKE_RUN_FAIL), `run download`
+# makes the artifact (FAKE_NO_DLL, FAKE_SETUP_VERSION spoil it), and
+# `release create` shows the release text it was given.
 cat > "$TMP/bin/gh" <<'EOF'
 #!/bin/bash
 [ "$1" = "auth" ] && exit "${FAKE_GH_AUTH_FAIL:-0}"
+if [ "$1" = "run" ]; then
+    case "$2" in
+        list)  echo "${FAKE_RUN_ID-4242}"; exit 0 ;;
+        watch) exit "${FAKE_RUN_FAIL:-0}" ;;
+        download)
+            name=""; dir=""
+            while [ $# -gt 0 ]; do
+                case "$1" in -n) name="$2"; shift ;; -D) dir="$2"; shift ;; esac; shift
+            done
+            mkdir -p "$dir"
+            case "$name" in
+                *-windows-vst3)
+                    mkdir -p "$dir/Plug.vst3/Contents/x86_64-win"
+                    [ "${FAKE_NO_DLL:-0}" = 1 ] || echo dll > "$dir/Plug.vst3/Contents/x86_64-win/Plug.vst3" ;;
+                *-windows-installer)
+                    echo exe > "$dir/Plug-${FAKE_SETUP_VERSION:-1.0.0.1}-windows-setup.exe" ;;
+                *) exit 1 ;;
+            esac
+            exit 0 ;;
+    esac
+fi
 echo "gh $*"
+if [ "$1" = "release" ]; then
+    while [ $# -gt 0 ]; do
+        case "$1" in --notes-file) cat "$2" ;; *.zip) unzip -l "$1" ;; esac; shift
+    done
+fi
 EOF
 chmod +x "$TMP/bin"/*
 export PATH="$TMP/bin:$PATH"
@@ -62,6 +92,8 @@ setup () {
     cp "$SCRIPT" installer/ && chmod +x installer/publish-release.sh
     # The name comes from build-installer.sh's NAME=, as in every project.
     printf '#!/bin/bash\nNAME="Plug"\n' > installer/build-installer.sh
+    mkdir -p .github/workflows
+    printf 'name: ${{ x }}-windows-vst3\nname: ${{ x }}-windows-installer\n' > .github/workflows/build.yml
     printf 'notes\n\nSHA-256: <paste from: shasum -a 256 x>\n' \
         > installer/release-notes-1.0.0.1.md
     : > installer/Plug-1.0.0.1.pkg
@@ -91,17 +123,19 @@ case_ () {   # case_ <want-exit> <label> [VAR=value | --arg ...]
     setup >/dev/null 2>&1
     [ -n "${PREP:-}" ] && eval "$PREP"
     # ${a[@]+...}: bash 3.2, macOS's, calls an empty array unbound under set -u.
-    ( cd "$TMP/proj" && env ${envs[@]+"${envs[@]}"} ./installer/publish-release.sh --dry-run ${args[@]+"${args[@]}"} ) \
+    local dry="--dry-run"; [ "${NODRY:-0}" = 1 ] && dry=""
+    ( cd "$TMP/proj" && env WIN_POLL=0 ${envs[@]+"${envs[@]}"} ./installer/publish-release.sh $dry ${args[@]+"${args[@]}"} ) \
         > "$TMP/out" 2>&1
     local got=$?
-    if [ "$got" = "$want" ] && { [ -z "${EXPECT:-}" ] || grep -q -- "$EXPECT" "$TMP/out"; }; then
+    if [ "$got" = "$want" ] && { [ -z "${EXPECT:-}" ] || grep -q -- "$EXPECT" "$TMP/out"; } \
+       && { [ -z "${POST:-}" ] || ( eval "$POST" ) >/dev/null 2>&1; }; then
         printf '  ok    %s\n' "$label"; pass=$((pass+1))
     else
-        printf '  FAIL  %s (wanted exit %s, got %s%s)\n' "$label" "$want" "$got" "${EXPECT:+, looking for: $EXPECT}"
+        printf '  FAIL  %s (wanted exit %s, got %s%s%s)\n' "$label" "$want" "$got" "${EXPECT:+, looking for: $EXPECT}" "${POST:+, then: $POST}"
         grep -m2 . "$TMP/out" | sed 's/^/        /'
         fail=$((fail+1))
     fi
-    unset PREP EXPECT
+    unset PREP EXPECT POST NODRY
 }
 
 echo "PUBLISH GUARDS - the refusals that stand between a bad build and a tag"
@@ -165,6 +199,45 @@ case_ 1 "refuses when origin cannot be reached to check the tag"
 PREP='cd "$TMP/proj" && git remote add up "$TMP/origin.git" && git remote set-url origin "$TMP/nowhere.git"'
 EXPECT="would push"
 case_ 0 "--remote pushes to, and checks tags on, the remote it is given" --remote up
+
+echo
+echo "WINDOWS - the Actions build of the same sources, attached to the same release"
+NO_TAG='! git --git-dir="$TMP/origin.git" rev-parse -q --verify refs/tags/v1.0.0.1'
+HAS_TAG='[ "$(git --git-dir="$TMP/origin.git" rev-list -n1 v1.0.0.1)" = "$(sed -n s/^commit=//p "$TMP/proj/installer/.built-from")" ]'
+
+NODRY=1 POST="$HAS_TAG"
+EXPECT="gh release create v1.0.0.1 .*Plug-1.0.0.1.pkg .*Plug-1.0.0.1-windows-vst3.zip .*Plug-1.0.0.1-windows-setup.exe"
+case_ 0 "publishes the .pkg, the Windows zip and the installer; tags the build commit"
+
+NODRY=1 EXPECT="Plug-1.0.0.1-windows-setup.exe  SHA-256: [0-9a-f]"
+case_ 0 "the release text carries the Windows checksums"
+
+NODRY=1 EXPECT=" Plug.vst3/Contents/x86_64-win/Plug.vst3"
+case_ 0 "the zip holds the whole bundle folder, DLL inside"
+
+NODRY=1 POST="$NO_TAG" EXPECT="Windows build failed"
+case_ 1 "a failed Windows build: refused, and NO tag is pushed"            FAKE_RUN_FAIL=1
+
+NODRY=1 POST="$NO_TAG" EXPECT="no Actions run"
+case_ 1 "no Windows run appears: refused, and NO tag is pushed"           FAKE_RUN_ID= WIN_RUN_APPEAR_TIMEOUT=0
+
+NODRY=1 POST="$NO_TAG" EXPECT="has no Plug-1.0.0.1-windows-setup.exe"
+case_ 1 "a Windows installer of another version: refused, NO tag"         FAKE_SETUP_VERSION=1.0.0.0
+
+NODRY=1 POST="$NO_TAG" EXPECT="x86_64-win"
+case_ 1 "a Windows plug-in without its DLL: refused, NO tag"              FAKE_NO_DLL=1
+
+EXPECT="change more than the notes"
+PREP='cd "$TMP/proj" && echo x >> CMakeLists.txt && git commit -qam "a later change"'
+case_ 1 "refuses when a commit after the build changes more than the notes"
+
+PREP='cd "$TMP/proj" && echo x >> installer/release-notes-1.0.0.1.md && git commit -qam "notes only"'
+EXPECT="would wait for the Windows build"
+case_ 0 "a later commit to the notes alone is fine"
+
+EXPECT="no workflow at"
+PREP='cd "$TMP/proj" && git rm -q -r .github && git commit -qm "no CI" && sedi "s/^commit=.*/commit=$(git rev-parse HEAD)/" installer/.built-from'
+case_ 1 "refuses when there is no workflow to build Windows"
 
 echo
 echo "--------------------"
