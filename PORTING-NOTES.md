@@ -186,6 +186,10 @@ Choices the design left open, and what was chosen:
   the last IR loaded while the host runs. The response screen shows the IR's
   response when Type is IR; Size, Box and Modes are dimmed while an IR
   plays. Tested by `testSpeakerIr`.
+- Version bumped to **1.1.0.0** (AU 0x00010100) for the howl, the speaker
+  IR loader, the Freq Shift fix and the Broken Mixing Desk preset (new
+  parameters, so the minor number moves); notes in
+  `installer/release-notes-1.1.0.0.md`.
 - **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
   with Box; box colour a peak at `5000 / size` Hz, up to +9 dB; top end a
   low pass at `9000 (10 / size)^0.4` Hz. Modes add two peaks at

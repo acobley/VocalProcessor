@@ -383,7 +383,7 @@ is the whole goal.
 
 ## Factory presets
 
-**VocalProcessor's fifteen factory presets live inside the plug-in**, as a
+**VocalProcessor's sixteen factory presets live inside the plug-in**, as a
 VST3 program list that Steinberg's AU wrapper turns into AU factory presets,
 so both formats show them in the host's preset menu and there are no preset
 files to install. `installer/presets/` does not exist, so `build-installer.sh`
