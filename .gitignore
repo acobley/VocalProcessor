@@ -16,6 +16,9 @@ installer/.built-from
 *.certSigningRequest
 *.p12
 *.pfx
+*.key
+*.crt
+*.pem
 *.p8
 AuthKey_*
 

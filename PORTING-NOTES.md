@@ -465,3 +465,43 @@ tests/run-tests.sh                     # 5228 checks, 0 failures
 
 MSVC itself cannot run on the Mac: the first real Windows compile is the
 GitHub Actions run.
+
+### Windows installer and signing (5 Dec 2026)
+
+Copied from WornVinyl-VSTi (its PORTING-NOTES section 10), same layout.
+`installer/windows/VocalProcessor.iss` (Inno Setup 6) is built by the Windows
+job after the plug-in: artifact **VocalProcessor-windows-installer**,
+`VocalProcessor-<version>-windows-setup.exe`, version read from
+`PLUGIN_VERSION`. It installs the whole `VocalProcessor.vst3` folder into
+`C:\Program Files\Common Files\VST3`, clears an older copy first, needs
+admin, x64 Windows 10+, shows the GPL, and adds an uninstaller. Its **AppId
+`{CAE1D5A3-4416-458C-BEE2-7218B93DC0BD}` is permanent**: change it and an
+upgrade installs beside the old version.
+
+`installer/windows/sign.ps1` signs the plug-in DLL (before the vst3 artifact
+is uploaded) and the setup .exe (SHA-256, DigiCert timestamp) when the
+repository secrets `WIN_CERT_PFX_BASE64` and `WIN_CERT_PASSWORD` exist;
+without them everything builds unsigned and the log says so. The certificate
+is WornVinyl's self-signed **CN=AE Cobley** code-signing certificate (valid
+to 2 Dec 2031), kept on the Mac in `~/R2Project-keys/WornVinyl/` and never in
+the repo (`.gitignore` blocks `*.key *.crt *.pem *.pfx *.p12 *.cer`).
+Self-signed means: the file is shown to be unchanged since signing, and a PC
+that has `wv-codesign.crt` in *Trusted Root* and *Trusted Publishers* names
+"AE Cobley"; everywhere else Windows says "Unknown publisher" and
+SmartScreen still warns.
+
+Secrets are per repository, so VocalProcessor needs its own copy. The old
+.pfx's password was lost, so make a fresh .pfx from the .crt and .key with a
+new password (the same certificate and key, so the signature is identical):
+
+```sh
+cd ~/R2Project-keys/WornVinyl
+openssl pkcs12 -export -inkey wv-codesign.key -in wv-codesign.crt \
+    -out vp-codesign.pfx -name "AE Cobley"        # asks for a new export password
+base64 -i vp-codesign.pfx | gh secret set WIN_CERT_PFX_BASE64 -R acobley/VocalProcessor
+gh secret set WIN_CERT_PASSWORD -R acobley/VocalProcessor   # type the same password
+```
+
+If Windows' signtool refuses the .pfx ("password is not correct" when it is),
+OpenSSL 3's default AES encryption is the cause: add `-legacy` (or
+`-certpbe PBE-SHA1-3DES -keypbe PBE-SHA1-3DES -macalg sha1`) to the export.
