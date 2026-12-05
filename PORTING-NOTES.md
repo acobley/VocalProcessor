@@ -430,6 +430,8 @@ the newest Visual Studio installed); `.github/workflows/build.yml`.
   only MSVC switch that restores NaN semantics. Lesson: **no NaN sentinels,
   and no NaN comparisons outside `std::isfinite` guards** - the SDK's
   fast-math on both platforms makes them unreliable.
+  Version bumped to **1.0.2.0** (AU 0x00010002) for this and the first
+  Windows release; notes in `installer/release-notes-1.0.2.0.md`.
 
 **DSP portability.** Already clean: `kPi` in `DspBlocks.h` (no `M_PI`),
 explicit standard headers, no VLAs or builtins. `DenormalGuard.h` now uses

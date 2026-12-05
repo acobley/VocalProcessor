@@ -41,9 +41,9 @@
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>1.0.1</string>
+	<string>1.0.2</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0.1</string>
+	<string>1.0.2</string>
 
 	<key>AudioComponents</key>
 	<array>
@@ -69,15 +69,15 @@
 			<!-- CHANGE ME if this is an instrument (aumu) rather than an effect -->
 			<key>type</key>
 			<string>aufx</string>
-			<!-- 0x00010001 == 1.0.1 -->
+			<!-- 0x00010002 == 1.0.2 -->
 			<key>version</key>
-			<integer>65537</integer>
+			<integer>65538</integer>
 		</dict>
 	</array>
 
 	<!-- Read by the wrapper with sscanf("%x"), so this one is a hex string. -->
 	<key>AudioUnit Version</key>
-	<string>00010001</string>
+	<string>00010002</string>
 
 	<!-- MUST match what your processor's setBusArrangements accepts. If you
 	     widen the bus support there, widen it here too or hosts will not
