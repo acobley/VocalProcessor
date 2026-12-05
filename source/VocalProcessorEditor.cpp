@@ -8,6 +8,19 @@
 #include "VocalProcessorLayout.h"
 #include "VocalProcessorPanelViews.h"
 #include "VocalProcessorPresets.h"
+#include "version.h"
+
+// The commit this was built from - generated on every build by
+// cmake-git-version.cmake. Absent (a build outside CMake), the About box
+// says "not built from git".
+#if __has_include("VocalProcessorGitVersion.h")
+#include "VocalProcessorGitVersion.h"
+#endif
+#ifndef VOCALPROCESSOR_GIT_COMMIT
+#define VOCALPROCESSOR_GIT_COMMIT ""
+#define VOCALPROCESSOR_GIT_BRANCH ""
+#define VOCALPROCESSOR_GIT_DIRTY  0
+#endif
 
 #include "pluginterfaces/base/ustring.h"
 
@@ -56,6 +69,58 @@ bool isFolder (const std::string& path)
 #endif
 }
 
+#if defined(_WIN32)
+std::string narrow (const wchar_t* w, int length)
+{
+	const int n = WideCharToMultiByte (CP_UTF8, 0, w, length, nullptr, 0, nullptr, nullptr);
+	if (n <= 0)
+		return {};
+	std::string s (static_cast<size_t> (n), '\0');
+	WideCharToMultiByte (CP_UTF8, 0, w, length, &s[0], n, nullptr, nullptr);
+	return s;
+}
+#endif
+
+/** The file our own code was loaded from: ask the loader which binary holds
+    this very function. (The AU wrapper's .component holds the VST3 inside
+    it - AboutInfo.h's bundlePath () sorts out which bundle to name.) */
+std::string moduleBinaryPath ()
+{
+#if defined(_WIN32)
+	HMODULE handle = nullptr;
+	if (! GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                          reinterpret_cast<LPCWSTR> (&moduleBinaryPath), &handle))
+		return {};
+	static wchar_t buffer[32768];
+	const DWORD length = GetModuleFileNameW (handle, buffer, 32768);
+	return length > 0 && length < 32768 ? narrow (buffer, static_cast<int> (length)) : std::string ();
+#else
+	Dl_info info;
+	if (dladdr (reinterpret_cast<const void*> (&moduleBinaryPath), &info) && info.dli_fname)
+		return info.dli_fname;
+	return {};
+#endif
+}
+
+/** The application we are running in. */
+std::string processName ()
+{
+#if defined(_WIN32)
+	static wchar_t buffer[32768];
+	const DWORD length = GetModuleFileNameW (nullptr, buffer, 32768);
+	if (length == 0 || length >= 32768)
+		return {};
+	std::string s = narrow (buffer, static_cast<int> (length));
+	const auto slash = s.find_last_of ("\\/");
+	s = (slash == std::string::npos) ? s : s.substr (slash + 1);
+	const auto dot = s.rfind ('.');
+	return dot == std::string::npos ? s : s.substr (0, dot);
+#else
+	const char* name = getprogname ();
+	return name ? name : "";
+#endif
+}
+
 /** The bundled IRs: <bundle>.vst3/Contents/Resources/Speaker IRs, found from
     this module's own file - .../Contents/MacOS/VocalProcessor on a Mac
     (inside the .component's embedded plugin.vst3 for the AU), and
@@ -63,28 +128,11 @@ bool isFolder (const std::string& path)
     isn't there. */
 std::string irFolder ()
 {
-	std::string module;
+	std::string module = moduleBinaryPath ();
 #if defined(_WIN32)
-	HMODULE handle = nullptr;
-	if (GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-	                        reinterpret_cast<LPCWSTR> (&irFolder), &handle))
-	{
-		wchar_t buffer[32768];
-		DWORD length = GetModuleFileNameW (handle, buffer, 32768);
-		if (length > 0 && length < 32768)
-		{
-			int n = WideCharToMultiByte (CP_UTF8, 0, buffer, static_cast<int> (length), nullptr, 0, nullptr, nullptr);
-			module.resize (n > 0 ? n : 0);
-			if (n > 0)
-				WideCharToMultiByte (CP_UTF8, 0, buffer, static_cast<int> (length), &module[0], n, nullptr, nullptr);
-		}
-	}
 	const char separators[] = "\\/";
 	const char* sep = "\\";
 #else
-	Dl_info info;
-	if (dladdr (reinterpret_cast<const void*> (&irFolder), &info) && info.dli_fname)
-		module = info.dli_fname;
 	const char separators[] = "/";
 	const char* sep = "/";
 #endif
@@ -132,6 +180,11 @@ bool PLUGIN_API Editor::open (void* parent, const PlatformType& platformType)
 void PLUGIN_API Editor::close ()
 {
 	mTimer = nullptr;
+	if (frame != nullptr)
+		frame->unregisterKeyboardHook (&mEscapeHook);
+	mLogo = nullptr;
+	mAbout = nullptr;
+	mAboutGeneration = -1;
 	mControls.clear ();
 	mScope = nullptr;
 	mPreset = nullptr;
@@ -220,7 +273,81 @@ void Editor::buildViews (CFrame* target)
 		frame->addView (control);
 	}
 
+	// The wordmark opens the About box, which goes last so it is on top of
+	// everything, hidden until then. Escape closes it: a hook on the frame,
+	// because the box never has keyboard focus.
+	mLogo = new Panel::LogoButton (toCRect (wordmarkRect ()), [this] () { openAbout (); });
+	frame->addView (mLogo);
+	mAbout = new Panel::AboutBox (CRect (0, 0, kEditorWidth, kEditorHeight), [this] () { closeAbout (); });
+	mAbout->setVisible (false);
+	frame->addView (mAbout);
+	mEscapeHook.editor = this;
+	frame->registerKeyboardHook (&mEscapeHook);
+
 	refresh ();
+}
+
+//------------------------------------------------------------------------
+// The About box
+//------------------------------------------------------------------------
+About::Info Editor::aboutInfo () const
+{
+	About::Info info;
+	info.version     = FULL_VERSION_STR;
+	info.commit      = VOCALPROCESSOR_GIT_COMMIT;
+	info.branch      = VOCALPROCESSOR_GIT_BRANCH;
+	info.dirty       = VOCALPROCESSOR_GIT_DIRTY != 0;
+	info.binaryPath  = moduleBinaryPath ();
+	info.processName = processName ();
+	if (mController != nullptr)
+	{
+		info.audio    = mController->getAudioSettings ();
+		info.hostName = mController->getHostName ();
+	}
+	return info;
+}
+
+bool Editor::isAboutOpen () const
+{
+	return mAbout != nullptr && mAbout->isVisible ();
+}
+
+void Editor::refreshAbout ()
+{
+	if (mAbout == nullptr)
+		return;
+	if (mController != nullptr)
+		mAboutGeneration = mController->audioGeneration ();
+	mAbout->setRows (About::rows (aboutInfo ()));
+}
+
+void Editor::openAbout ()
+{
+	if (mAbout == nullptr || isAboutOpen ())
+		return;
+	refreshAbout ();
+	mAbout->setVisible (true);
+	mAbout->invalid ();
+}
+
+void Editor::closeAbout ()
+{
+	// Called from the box's own mouse handler: hide it, never remove it.
+	if (! isAboutOpen ())
+		return;
+	mAbout->setVisible (false);
+	if (frame != nullptr)
+		frame->invalid ();
+}
+
+void Editor::EscapeHook::onKeyboardEvent (KeyboardEvent& event, CFrame*)
+{
+	if (editor != nullptr && editor->isAboutOpen () && event.type == EventType::KeyDown
+	    && event.virt == VirtualKey::Escape)
+	{
+		editor->closeAbout ();
+		event.consumed = true;
+	}
 }
 
 //------------------------------------------------------------------------
@@ -281,6 +408,11 @@ void Editor::refresh ()
 	// without the host telling the controller. The answer lands before a
 	// later tick reads the values below.
 	mController->requestProgram ();
+
+	// The About box, if it is up and the processor has been re-activated
+	// (a new sample rate, block size, a bounce) since its rows were built.
+	if (isAboutOpen () && mController->audioGeneration () != mAboutGeneration)
+		refreshAbout ();
 
 	for (CControl* control : mControls)
 	{

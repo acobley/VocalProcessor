@@ -18,6 +18,8 @@
 //                  header. Click the arrows to step, the name for a menu.
 //   IrPanel        new: the speaker IR's name on a small OLED, and a LOAD
 //                  button under it. A click anywhere asks for the file.
+//   LogoButton     the wordmark, clickable: opens the About box.
+//   AboutBox       WornVinyl's About box, over the dimmed panel.
 //
 // THE SAME RULES AS R2SYNTH. No bitmaps: everything is paths, the
 // lettering included. And no numbers made here: every reading comes in
@@ -27,6 +29,7 @@
 
 #pragma once
 
+#include "AboutInfo.h"
 #include "SciFiLettering.h"
 #include "VocalProcessorLayout.h"
 #include "vstgui/vstgui.h"
@@ -233,6 +236,50 @@ private:
 	std::string mName;
 	bool mActive = false;   // Speaker Type is IR: the name lit, not dimmed
 	std::function<void ()> mOnLoad;
+};
+
+//------------------------------------------------------------------------
+/** The wordmark as a button: draws nothing (the Backdrop paints VOCAL
+    PROCESSOR), shows a hand over it, and opens the About box on a click. */
+class LogoButton : public VSTGUI::CView
+{
+public:
+	LogoButton (const VSTGUI::CRect& size, std::function<void ()> onClick);
+	void draw (VSTGUI::CDrawContext* context) override;
+	void onMouseEnterEvent (VSTGUI::MouseEnterEvent& event) override;
+	void onMouseExitEvent (VSTGUI::MouseExitEvent& event) override;
+	void onMouseDownEvent (VSTGUI::MouseDownEvent& event) override;
+	void onMouseUpEvent (VSTGUI::MouseUpEvent& event) override;
+	CLASS_METHODS (LogoButton, VSTGUI::CView)
+
+private:
+	std::function<void ()> mOnClick;
+};
+
+//------------------------------------------------------------------------
+/** THE ABOUT BOX (WornVinyl's, SpaceDub's before it). Covers the whole
+    editor: dims the panel, draws a section-style box with the wordmark and
+    the rows from AboutInfo.h, and swallows every mouse event so nothing
+    underneath can be touched while it is up. Any click closes it (as does
+    Escape - the editor's keyboard hook). Kept in the frame for the
+    editor's life and shown / hidden, never removed: it closes from inside
+    its own mouse handler. */
+class AboutBox : public VSTGUI::CView
+{
+public:
+	AboutBox (const VSTGUI::CRect& size, std::function<void ()> onClose);
+	void setRows (std::vector<About::Row> rows);
+	const std::vector<About::Row>& getRows () const { return mRows; }
+	void draw (VSTGUI::CDrawContext* context) override;
+	void onMouseDownEvent (VSTGUI::MouseDownEvent& event) override;
+	void onMouseUpEvent (VSTGUI::MouseUpEvent& event) override;
+	void onMouseMoveEvent (VSTGUI::MouseMoveEvent& event) override;
+	void onMouseWheelEvent (VSTGUI::MouseWheelEvent& event) override;
+	CLASS_METHODS (AboutBox, VSTGUI::CView)
+
+private:
+	std::function<void ()> mOnClose;
+	std::vector<About::Row> mRows;
 };
 
 //------------------------------------------------------------------------

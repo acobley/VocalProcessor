@@ -19,6 +19,7 @@
 //     and printed - a level that clips masks every other fault.
 //------------------------------------------------------------------------
 
+#include "AboutInfo.h"
 #include "DenormalGuard.h"
 #include "SpeakerIr.h"
 #include "SpeechVocoder.h"
@@ -1685,6 +1686,117 @@ static void testLayout ()
 }
 
 //------------------------------------------------------------------------
+static bool allDrawable (const std::string& s)
+{
+	for (uint32_t c : Lettering::codePoints (s))
+		if (c != ' ' && Lettering::glyphFor (c) == nullptr)
+			return false;
+	return true;
+}
+
+/** The About box (AboutInfo.h, WornVinyl's): its button covers the
+    wordmark and nothing else, and every row fits the box at its worst. */
+static void testAboutBox ()
+{
+	using namespace Layout;
+	using namespace About;
+	std::printf ("-- the About box\n");
+
+	// The wordmark's button: round VOCAL PROCESSOR, clear of the divider
+	// (22 px past the wordmark), the header rule and every control.
+	const Rect wm = wordmarkRect ();
+	const double wmRight = kWordmarkLeft + Lettering::width ("VOCAL", kTextWordmark) + kWordmarkGap
+	                       + Lettering::width ("PROCESSOR", kTextWordmark);
+	const double wmCentre = kHeaderHeight / 2.0;
+	CHECK (wm.left <= kWordmarkLeft && wm.right >= wmRight && wm.top <= wmCentre - kTextWordmark.height () / 2.0
+	       && wm.bottom >= wmCentre + kTextWordmark.height () / 2.0, "the wordmark's button covers VOCAL PROCESSOR");
+	CHECK (wm.right < wmRight + 22.0 && wm.bottom <= kHeaderHeight - 2 && wm.right < presetRect ().left - 60,
+	       "the wordmark's button stays left of the divider and above the rule");
+	for (const Control& c : kControls)
+	{
+		const Rect r = controlRect (c);
+		CHECK (r.right <= wm.left || r.left >= wm.right || r.bottom <= wm.top || r.top >= wm.bottom,
+		       "%s under the wordmark's button", c.label);
+	}
+
+	const std::string dev = "/Users/andy/DXi-DEv/VocalProcessor/build/VST3/Release/VocalProcessor.vst3";
+	CHECK (bundlePath (dev + "/Contents/MacOS/VocalProcessor") == dev, "the VST3 bundle is found from its binary");
+	CHECK (bundlePath ("/Library/Audio/Plug-Ins/Components/VocalProcessor.component/Contents/Resources/"
+	                   "plugin.vst3/Contents/MacOS/VocalProcessor")
+	           == "/Library/Audio/Plug-Ins/Components/VocalProcessor.component",
+	       "under the AU wrapper the .component is what is named");
+	const std::string win = "C:\\Program Files\\Common Files\\VST3\\VocalProcessor.vst3";
+	CHECK (bundlePath (win + "\\Contents\\x86_64-win\\VocalProcessor.vst3") == win,
+	       "on Windows the .vst3 folder is named, not the DLL inside it");
+	CHECK (rateText (44100) == "44.1 kHz" && rateText (48000) == "48 kHz", "sample rates written as kHz");
+
+	auto joined = [] (const std::vector<std::string>& v) { std::string j; for (auto& l : v) j += l; return j; };
+	const auto wrapped = wrapPath (dev, kAboutValueW, 3);
+	CHECK (joined (wrapped) == dev, "a wrapped path reads back whole");
+	for (size_t i = 0; i + 1 < wrapped.size (); ++i)
+		CHECK (wrapped[i].back () == '/', "a path line breaks after a '/'");
+	std::string deep = "/Volumes/Projects";
+	for (int i = 0; i < 20; ++i)
+		deep += "/a-very-long-folder-name-" + std::to_string (i);
+	deep += "/VocalProcessor.vst3";
+	const auto cut = wrapPath (deep, kAboutValueW, kAboutPathLines);
+	CHECK (static_cast<int> (cut.size ()) == kAboutPathLines && cut.front ().rfind ("...", 0) == 0,
+	       "a very long path is cut to its lines, from the start");
+
+	// Worst case: every row as long as it can reasonably get.
+	Info info;
+	info.version = "22.22.222.2222";
+	info.commit = "abcdef0"; info.branch = "feature/a-rather-long-branch"; info.dirty = true;
+	info.audio = { true, 192000.0, 8192, 64, 2, 2 };
+	info.hostName = "Steinberg Cubase Pro 14.0.30";
+	info.processName = "Cubase 14";
+	info.binaryPath = deep + "/Contents/MacOS/VocalProcessor";
+	const auto rs = rows (info);
+	CHECK (rs.size () == 8, "the About box has its eight rows (%zu)", rs.size ());
+	const double labelRoom = kAboutValueX - kAboutLabelX - 10.0;
+	double widest = 0.0;
+	for (const auto& r : rs)
+	{
+		CHECK (Lettering::width (r.label, kTextAboutLabel) <= labelRoom, "About label fits: %s", r.label.c_str ());
+		CHECK (allDrawable (r.label), "About label drawable: %s", r.label.c_str ());
+		for (const auto& l : r.lines)
+		{
+			widest = std::max (widest, textWidth (l));
+			CHECK (textWidth (l) <= kAboutValueW, "About value fits: %s", l.c_str ());
+		}
+	}
+	const double lastY = rowCentreY (rs, rs.size () - 1)
+	                     + kAboutLineGap * static_cast<double> (rs.back ().lines.size () - 1);
+	CHECK (lastY + 10.0 < kAboutFooterY - 16.0, "the About rows clear the footer (%.0f, rule at %.0f)", lastY,
+	       kAboutFooterY - 16.0);
+	const double boxW = kAboutBox.width () - 48.0;
+	CHECK (textWidth (kAboutTagline) <= boxW && allDrawable (kAboutTagline), "the About tagline fits");
+	CHECK (Lettering::width (kAboutFooter, kTextAboutNote) <= boxW && allDrawable (kAboutFooter), "the About footer fits");
+	const double wmW = Lettering::width ("VOCAL", kTextWordmark) + kWordmarkGap + Lettering::width ("PROCESSOR", kTextWordmark);
+	CHECK (wmW <= boxW && kAboutWordmarkY + kTextWordmark.height () / 2.0 < kAboutBox.top + 62.0,
+	       "the wordmark fits the box's header band");
+	CHECK (kAboutBox.left + kAboutBox.right == kEditorWidth && kAboutBox.top + kAboutBox.bottom == kEditorHeight,
+	       "the About box is centred");
+	std::printf ("   widest value %.0f of %.0f px; last row at %.0f, footer rule at %.0f\n", widest, kAboutValueW,
+	             lastY, kAboutFooterY - 16.0);
+
+	// NEGATIVE CONTROL: the same worst case in a box 200 px narrower must not fit.
+	bool overflow = false;
+	for (const auto& r : rows (info, kAboutValueW + 200.0))
+		for (const auto& l : r.lines)
+			overflow = overflow || textWidth (l) > kAboutValueW - 200.0;
+	CHECK (overflow, "negative control: the worst case overflows a box 200 px narrower");
+
+	// The Audio Unit wrapper names the app, not itself; not yet running.
+	Info au;
+	au.hostName = kAUWrapperHostName;
+	au.processName = "Logic Pro";
+	const auto ar = rows (au);
+	CHECK (ar[2].lines[0].find ("Audio Unit") == 0 && ar[3].lines[0] == "Logic Pro" && ar[4].lines[0] == "not running yet",
+	       "under the AU wrapper: format, host and audio rows");
+}
+
+//------------------------------------------------------------------------
 int main ()
 {
 	testParamTable ();
@@ -1703,6 +1815,7 @@ int main ()
 	testPresetCrossfade ();
 	testPresets ();
 	testLayout ();
+	testAboutBox ();
 	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

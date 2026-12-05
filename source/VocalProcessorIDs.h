@@ -55,4 +55,16 @@ static const char* const kProgramAttribute      = "Index";
 static const char* const kIrMessage   = "VocalProcessorSpeakerIr";
 static const char* const kIrAttribute = "Ir";
 
+//------------------------------------------------------------------------
+// THE AUDIO SETTINGS, processor -> controller, for the About box (added
+// 5 Dec 2026, as WornVinyl's). Sent from setActive (UI thread), when the
+// host has just set them. The controller keeps them.
+//------------------------------------------------------------------------
+static const char* const kAudioSettingsMessage = "VocalProcessorAudioSettings";
+static const char* const kSampleRateAttribute  = "sampleRate";
+static const char* const kMaxBlockAttribute    = "maxBlock";
+static const char* const kSampleBitsAttribute  = "sampleBits";
+static const char* const kProcessModeAttribute = "processMode";
+static const char* const kChannelsAttribute    = "channels";
+
 } // namespace VocalProcessor

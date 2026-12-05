@@ -431,6 +431,18 @@ Verified 26 Nov 2026: `tools/au-view-check` opens the AU view (1396 x
 720) twice with no crash; Steinberg's `editorhost` opened the VST3's view
 at the same size and was still running after four seconds.
 
+### The About box (5 Dec 2026)
+
+Click VOCAL PROCESSOR in the header and an About box opens over the dimmed
+panel, as in WornVinyl (and SpaceDub before it). It shows the version, the git
+commit it was built from, VST3 or AU, the host, the sample rate, channels and
+block size, where it was loaded from, and the authors. A click anywhere or Escape
+closes it. `source/AboutInfo.h` (no VSTGUI) decides what it says and is tested by
+`testAboutBox`. `Panel::LogoButton` / `Panel::AboutBox` draw it. The processor
+sends its ProcessSetup from setActive (`kAudioSettingsMessage`). The commit is
+stamped on every build by `cmake-git-version.cmake` into
+`build/generated/VocalProcessorGitVersion.h`.
+
 ## 12. Windows (branch WindowsBuild, 3 Dec 2026)
 
 One codebase, one `main`: the Windows VST3 is built from the same sources,
