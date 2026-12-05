@@ -30,7 +30,7 @@ projects.
 | AU | `aufx VoPr AECo`, name `AE Cobley: VocalProcessor` | `resource/au-info.plist` |
 | Bundle ids | `audio.vocalprocessor.vst3`, `audio.vocalprocessor.audiounit` | `CMakeLists.txt` |
 | VST3 vendor | `AE Cobley` (no full stops - REAPER cuts an AU name at one) | `version.h`, `CMakeLists.txt` |
-| Parameter ids | 0-72, plus `kBypass` 1000 and `kProgram` 1001 | `source/VocalProcessorParams.h` - **append, never insert** |
+| Parameter ids | 0-74, plus `kBypass` 1000 and `kProgram` 1001 | `source/VocalProcessorParams.h` - **append, never insert** |
 | Preset list id | 1 | `VocalProcessorIDs.h` |
 
 ## 3. Structure
@@ -148,6 +148,15 @@ Choices the design left open, and what was chosen:
   ms) then the squelch tail. "Start and end" plays the beep at the pitch on
   open and at 2475/2525 of it on close, which is Quindar's spacing.
   Whistle keying is a random morse generator at a 70 ms dit.
+- **Feedback howl** (added 5 Dec 2026, ids 73-74): the speaker's input
+  comes round again about 6 ms later (rounded to whole periods of Howl
+  Pitch, 500 Hz-4 kHz), through a Q 4 band at the pitch. The loop gain is
+  sqrt(Howl) x (0.75 + 0.6 x voice), voice being the level at the speaker
+  (10/120 ms follower, full at -22 dBFS): loud words tip it past 1 from
+  Howl 55 %, and it dies in about a quarter second when they stop. A tanh
+  limiter inside the loop holds the ring under -6 dBFS. Off by default and
+  in every preset; cleared when it starts from Off and when fully
+  bypassed. Tested by `testHowl` at 44.1-192 kHz.
 - **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
   with Box; box colour a peak at `5000 / size` Hz, up to +9 dB; top end a
   low pass at `9000 (10 / size)^0.4` Hz. Modes add two peaks at
@@ -278,8 +287,9 @@ the card's figure.
   preset change the crossfade hides it.
 - **Only the Drive is oversampled.** The ring modulator, frequency shifter and
   codec are not; the codec's aliasing is its point.
-- From the design's own list: no megaphone feedback howl, no station-bleed
-  sidechain, no speaker impulse-response loader.
+- From the design's own list: no station-bleed sidechain, no speaker
+  impulse-response loader. (The megaphone feedback howl was added on
+  5 Dec 2026: Howl and Howl Pitch, ids 73-74, in the SPEAKER section.)
 - The talk gate's thresholds are fixed, not parameters.
 
 Cleared 5 Dec 2026: "the LPC vocoder runs about 5 dB quiet at 96 kHz" was

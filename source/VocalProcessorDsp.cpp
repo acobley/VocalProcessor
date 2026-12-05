@@ -91,6 +91,23 @@ constexpr double kHoldMs = 20.0;           // dropout "hold" repeats this much
 constexpr double kMaxWobbleDelayMs = 70.0; // 2 x (2 % / (2 pi 0.1 Hz)) and a margin
 constexpr double kMaxEchoMs = 850.0;
 constexpr double kMaxHornMs = 7.0;         // 100 cm, there and back, at 343 m/s
+
+// The feedback howl. The loop is the horn's sound reaching its own mic:
+// about 6 ms round, rounded to a whole number of periods of Howl Pitch so
+// the loop's tooth lands on it. A 0 dB-peak band at the pitch (Q 4) picks
+// that tooth. The loop gain rides on the voice: kHowlQuiet x sqrt(Howl)
+// with no voice, up to (kHowlQuiet + kHowlPush) x sqrt(Howl) on a loud
+// syllable - past 1 from Howl 55 %, so loud words tip it into a howl and
+// it dies within about a quarter second once they stop (at 0.75 a 6 ms
+// pass loses 2.5 dB). A soft limiter INSIDE the loop holds the ring under
+// kHowlCeiling (-6 dBFS) however long it is fed: it cannot run away.
+constexpr double kHowlLoopMs = 6.0;
+constexpr double kMaxHowlMs = 12.0;        // 6 ms plus a period at 500 Hz, and room
+constexpr double kHowlQ = 4.0;
+constexpr double kHowlQuiet = 0.75;
+constexpr double kHowlPush = 0.6;
+constexpr double kHowlVoiceRef = 0.08;     // a voice at -22 dBFS pushes it fully
+constexpr double kHowlCeiling = 0.5;
 constexpr double kBeepMs = 150.0;
 constexpr double kDitMs = 70.0;
 constexpr double kLevellerRefDb = -12.0;   // full make-up at this input level
@@ -162,6 +179,9 @@ struct Dsp::Channel
 	Biquad spkHigh, spkBox, spkMode[2], spkLow, rattleHigh;
 	DelayLine horn;
 	OnePoleLowPass hornDamp;
+	DelayLine howl;
+	Biquad howlBand;
+	void resetHowl () { howl.reset (); howlBand.reset (); }
 	Biquad postLow, postHigh;
 	DelayLine echo;
 	OnePoleLowPass echoDamp;
@@ -193,6 +213,7 @@ struct Dsp::Channel
 		spkLow.reset (); rattleHigh.reset ();
 		horn.reset ();
 		hornDamp.reset ();
+		resetHowl ();
 		postLow.reset ();
 		postHigh.reset ();
 		echo.reset ();
@@ -241,6 +262,7 @@ void Dsp::setSampleRate (double fs)
 	mVoiced.setSampleRate (fs);
 	mBypassStep = 1.0 / (0.010 * fs);
 	mBlockFadeStep = 1.0 / (0.005 * fs);
+	mHowlEnv.setTimes (fs, 10.0, 120.0);
 	mEchoTapStep = 1.0 / (0.030 * fs);
 	mHoldLength = std::max (1, static_cast<int> (kHoldMs * 0.001 * fs));
 	mBeepLength = std::max (1, static_cast<int> (kBeepMs * 0.001 * fs));
@@ -252,6 +274,7 @@ void Dsp::setSampleRate (double fs)
 		ch.hold.assign (static_cast<std::size_t> (mHoldLength), 0.0);
 		ch.wobble.allocate (static_cast<int> (kMaxWobbleDelayMs * 0.001 * fs) + 8);
 		ch.horn.allocate (static_cast<int> (kMaxHornMs * 0.001 * fs) + 8);
+		ch.howl.allocate (static_cast<int> (kMaxHowlMs * 0.001 * fs) + 8);
 		ch.echo.allocate (static_cast<int> (kMaxEchoMs * 0.001 * fs) + 8);
 		const double stretch = (c == 1) ? 1.037 : 1.0;
 		for (int i = 0; i < 4; ++i)
@@ -323,6 +346,8 @@ void Dsp::reset ()
 	mTailPending = false;
 	mTailRemaining = 0;
 	mBypassMix = mBypass ? 1.0 : 0.0;
+	mHowlEnv.reset ();
+	mHowlRunning = false;
 
 	// Run one control step so the gains and activity flags match the
 	// (snapped) parameters before the first sample.
@@ -489,6 +514,7 @@ void Dsp::controlStep ()
 	mWobbleOn = sm (kWobbleDepth) > 0.0;
 	mSpeakerOn = sm (kSpeakerAmount) > 0.0;
 	mHornOn = mSpeakerOn && sm (kHornLength) > 0.0;
+	mHowlOn = sm (kHowl) > 0.0;
 	mPostLowOn = sm (kPostLowCut) > kCutOffLow;
 	mPostHighOn = sm (kPostHighCut) < kCutOffHigh;
 	mEchoOn = sm (kEchoLevel) > kLevelOffDb;
@@ -651,6 +677,16 @@ void Dsp::updateCoefficients ()
 		mHornDelay = 2.0 * sm (kHornLength) * 0.01 / 343.0 * fs;
 		const double fbk = sm (kHornFeedback);
 		mHornNorm = std::sqrt (1.0 - fbk * fbk);
+	}
+
+	// Feedback howl.
+	if (mHowlOn && changed ({ kHowlPitch }))
+	{
+		const double f = sm (kHowlPitch);
+		for (auto& ch : mCh)
+			ch.howlBand.setBandPass (fs, f, kHowlQ);
+		const double periods = std::max (1.0, std::floor (kHowlLoopMs * 0.001 * f + 0.5));
+		mHowlDelay = periods * fs / f;
 	}
 
 	// Post-filter.
@@ -1089,6 +1125,7 @@ void Dsp::process (const float* const* in, int inChannels,
 		const double wobbleRate = sm (kWobbleRate);
 		const double wobbleAmp = sm (kWobbleDepth) / (kTwoPi * wobbleRate) * fs;   // samples
 		const double spkAmt = sm (kSpeakerAmount), rattle = sm (kRattle);
+		const double howlRoot = std::sqrt (sm (kHowl));
 		const bool modesOn = sm (kSpeakerModes) > 0.0;
 		const double hornFb = sm (kHornFeedback);
 		const double echoFb = sm (kEchoFeedback);
@@ -1478,6 +1515,35 @@ void Dsp::process (const float* const* in, int inChannels,
 				x[1] += nr;
 			}
 
+			// Feedback howl: the speaker's input comes round again, late,
+			// through the band at the pitch, at a gain the voice pushes up,
+			// and limited inside the loop.
+			if (mHowlOn)
+			{
+				if (! mHowlRunning)
+				{
+					for (auto& ch : mCh)
+						ch.resetHowl ();
+					mHowlEnv.reset ();
+					mHowlRunning = true;
+				}
+				const double voice = mHowlEnv.process (std::max (std::fabs (x[0]), std::fabs (x[1])));
+				const double push = std::min (1.0, voice / kHowlVoiceRef);
+				const double g = howlRoot * (kHowlQuiet + kHowlPush * push);
+				for (int c = 0; c < 2; ++c)
+				{
+					Channel& ch = mCh[static_cast<std::size_t> (c)];
+					// read (d) is d samples before the last push: d - 1
+					// before this sample is the loop's D samples ago.
+					const double back = ch.howlBand.process (ch.howl.read (mHowlDelay - 1.0));
+					const double ring = kHowlCeiling * std::tanh (g * back / kHowlCeiling);
+					x[c] += ring;
+					ch.howl.push (x[c]);
+				}
+			}
+			else
+				mHowlRunning = false;
+
 			// Speaker.
 			if (mSpeakerOn)
 			{
@@ -1622,6 +1688,9 @@ void Dsp::process (const float* const* in, int inChannels,
 			if (mBypassMix != bypassTarget)
 				mBypassMix = (mBypassMix < bypassTarget) ? std::min (1.0, mBypassMix + mBypassStep)
 				                                         : std::max (0.0, mBypassMix - mBypassStep);
+			// Fully bypassed, a howl is forgotten: it starts afresh on return.
+			if (mBypassMix >= 1.0)
+				mHowlRunning = false;
 
 			for (int c = 0; c < nOut; ++c)
 			{

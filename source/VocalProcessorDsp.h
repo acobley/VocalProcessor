@@ -149,6 +149,11 @@ private:
 	bool mVocoderOn = false, mRateOn = false, mBitsOn = false;
 	bool mFadeOn = false, mNotchOn = false, mDropoutsOn = false, mWobbleOn = false;
 	bool mNoiseOn = false, mSpeakerOn = false, mHornOn = false;
+	// The feedback howl: on while Howl is up, and its loop state cleared
+	// whenever it starts from Off.
+	bool mHowlOn = false, mHowlRunning = false;
+	double mHowlDelay = 1.0;
+	EnvelopeFollower mHowlEnv;
 	bool mPostLowOn = false, mPostHighOn = false, mEchoOn = false, mRoomOn = false;
 	int mLowSlope = 1, mHighSlope = 1;
 

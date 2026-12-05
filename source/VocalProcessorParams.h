@@ -40,7 +40,8 @@ using ParamID = std::uint32_t;
 // APPEND, NEVER INSERT. Hosts store parameter values against these ids; an
 // id that moves loads a saved project's value into the wrong control.
 // 0-61 are the design's chain, 62-70 the additions from its emulation
-// check, 71-72 the second ("robot") vocoder mode.
+// check, 71-72 the second ("robot") vocoder mode, 73-74 the megaphone's
+// feedback howl.
 //------------------------------------------------------------------------
 enum Param : ParamID
 {
@@ -148,6 +149,12 @@ enum Param : ParamID
 	//--------------------------------------------------------------------
 	kVocoderMode,       // 71
 	kRobotPitch,        // 72
+
+	//--------------------------------------------------------------------
+	// The megaphone's feedback howl: the horn heard by its own mic.
+	//--------------------------------------------------------------------
+	kHowl,              // 73
+	kHowlPitch,         // 74
 
 	kNumParams
 };

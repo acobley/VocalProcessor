@@ -261,6 +261,8 @@ constexpr Control kControls[] = {
 	{ kHornLength,      "HORN",      7, 1, 1, 1, K, false, nullptr },
 	{ kHornFeedback,    "HORN FB",   7, 2, 1, 1, K, false, nullptr },
 	{ kRattle,          "RATTLE",    7, 0, 2, 1, K, false, nullptr },
+	{ kHowl,            "HOWL",      7, 1, 2, 1, K, false, nullptr },
+	{ kHowlPitch,       "HOWL PITCH",7, 2, 2, 1, K, false, nullptr },
 
 	// SPACE (with the post-filter, which sits just before it)
 	{ kPostLowCut,      "POST LO",   8, 0, 0, 1, K, false, nullptr },

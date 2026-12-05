@@ -244,7 +244,7 @@ static void testParamTable ()
 			for (int i = 0; i <= d.stepCount; ++i)
 				CHECK (d.names[i] != nullptr, "%s name %d", d.title, i);
 	}
-	CHECK (kNumParams == 73, "kNumParams %d", int (kNumParams));
+	CHECK (kNumParams == 75, "kNumParams %d", int (kNumParams));
 	CHECK (kBypass == 1000 && paramDef (kBypass).id == kBypass, "bypass");
 	CHECK (paramDef (999).title[0] == '\0', "an unknown id must map to the empty def");
 
@@ -1081,6 +1081,121 @@ static void testFreqShiftThroughZero ()
 	}
 }
 
+/** The megaphone's feedback howl. It must howl on loud words, stay under
+    its -6 dBFS ceiling however hard it is pushed, die away once the voice
+    stops, and leave the path bit-identical once it is back at Off. With
+    every other block at its default the output is the input plus the
+    ring, so the ring is out - in. */
+static void testHowl ()
+{
+	std::printf ("-- feedback howl\n");
+	const auto ringOf = [] (const Stereo& out, const Stereo& in) {
+		Stereo r = out;
+		for (std::size_t i = 0; i < r.l.size (); ++i)
+		{
+			r.l[i] -= in.l[i];
+			r.r[i] -= in.r[i];
+		}
+		return r;
+	};
+	const auto render = [] (double fs, const Stereo& in, double howl, double pitch, double inGain,
+	                        int offAt = -1) {
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		setPlain (dsp, kHowl, howl);
+		setPlain (dsp, kHowlPitch, pitch);
+		setPlain (dsp, kInputGain, inGain);
+		dsp.snapToTargets ();
+		dsp.reset ();
+		Stereo out;
+		out.l.assign (in.l.size (), 0.0f);
+		out.r.assign (in.r.size (), 0.0f);
+		for (int pos = 0; pos < in.frames (); pos += 256)
+		{
+			if (pos == offAt)
+				setPlain (dsp, kHowl, 0.0);
+			const int n = std::min (256, in.frames () - pos);
+			const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+			float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+			dsp.process (ip, 2, op, 2, n);
+		}
+		return out;
+	};
+	CHECK (kParams[kHowl].plainDefault == 0.0, "Howl must default to Off");
+	for (int p = 0; p < factoryPresetCount (); ++p)
+	{
+		double v[kNumParams];
+		factoryPresetValues (p, v);
+		CHECK (v[kHowl] == kParams[kHowl].defaultNormalized (), "preset %s turns the howl on", factoryPresetName (p));
+	}
+
+	for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+	{
+		// 2.4 s of voice, then 1 s of silence. The synthetic voice's RMS
+		// for a -12 dBFS peak differs with the host rate (its pulses are
+		// one sample wide), so Input Gain brings it to -24 dBFS RMS: the
+		// howl rides on level, as a real one does.
+		const Stereo in = voiceSignal (fs, 2.4, 1.0, true);
+		const int voiceEnd = static_cast<int> (2.4 * fs);
+		const double gain = -24.0 - rmsDb (in, 0, voiceEnd);
+		const Stereo dry = render (fs, in, 0.0, 1000.0, gain);
+		for (double pitch : { 500.0, 1500.0, 4000.0 })
+		{
+			const Stereo ring = ringOf (render (fs, in, 100.0, pitch, gain), dry);
+			const double howlDb = rmsDb (ring, 0, voiceEnd) - rmsDb (dry, 0, voiceEnd);
+			const double ringPeak = peakDb (ring);
+			const double tail = peakDb (ring, voiceEnd + static_cast<int> (0.5 * fs));
+			if (fs == 48000.0)
+				std::printf ("   %4.0f Hz at 100 %%: ring %+5.1f dB on the voice, peak %5.1f dBFS, %6.1f dBFS 0.5 s after\n",
+				             pitch, howlDb, ringPeak, tail);
+			CHECK (allFinite (ring), "howl at %.0f Hz, %.0f: not finite", pitch, fs);
+			CHECK (ringPeak > -12.0, "howl at %.0f Hz, %.0f: rings only to %.1f dBFS - no howl", pitch, fs, ringPeak);
+			CHECK (ringPeak <= -6.0 + 0.01, "howl at %.0f Hz, %.0f: peak %.2f dBFS over the ceiling", pitch, fs, ringPeak);
+			CHECK (tail < -80.0, "howl at %.0f Hz, %.0f: still %.1f dBFS 0.5 s after the voice", pitch, fs, tail);
+		}
+	}
+
+	const double fs = 48000.0;
+	const Stereo in = voiceSignal (fs, 2.4, 1.0);
+	const int voiceEnd = static_cast<int> (2.4 * fs);
+
+	// Driven 24 dB into it: still under the ceiling, still dies away.
+	{
+		const Stereo hot = render (fs, in, 100.0, 1000.0, 24.0);
+		const Stereo dry = render (fs, in, 0.0, 1000.0, 24.0);
+		const Stereo ring = ringOf (hot, dry);
+		CHECK (allFinite (hot), "hot howl: not finite");
+		CHECK (peakDb (ring) <= -6.0 + 0.01, "hot howl peaks %.2f dBFS", peakDb (ring));
+		CHECK (peakDb (ring, voiceEnd + static_cast<int> (0.5 * fs)) < -80.0, "hot howl does not die away");
+	}
+
+	// Low settings colour loud words without taking off: the ring stays
+	// well under the voice.
+	{
+		const Stereo ring = ringOf (render (fs, in, 25.0, 1500.0, 0.0), in);
+		const double db = rmsDb (ring, 0, voiceEnd) - rmsDb (in, 0, voiceEnd);
+		std::printf ("   1500 Hz at 25 %%: ring %+5.1f dB on the voice\n", db);
+		CHECK (db < -6.0, "Howl 25 %% already howls (%+.1f dB)", db);
+	}
+
+	// Silence in, Howl full: nothing comes out of nothing.
+	{
+		Stereo quiet = in;
+		std::fill (quiet.l.begin (), quiet.l.end (), 0.0f);
+		std::fill (quiet.r.begin (), quiet.r.end (), 0.0f);
+		CHECK (peakDb (render (fs, quiet, 100.0, 1500.0, 24.0)) < -200.0, "howl from silence");
+	}
+
+	// Turned to Off in the middle of a howl: it goes, and the path is
+	// bit-identical to Off once it has.
+	{
+		const int offAt = static_cast<int> (1.2 * fs) / 256 * 256;
+		const Stereo out = render (fs, in, 100.0, 1500.0, 0.0, offAt);
+		CHECK (allFinite (out), "howl turned off: not finite");
+		CHECK (identical (out, in, offAt + static_cast<int> (0.5 * fs)), "Howl back at Off is not bit-identical");
+	}
+}
+
 //------------------------------------------------------------------------
 // The panel's layout: the only way to check it without opening a host.
 //------------------------------------------------------------------------
@@ -1205,6 +1320,7 @@ int main ()
 	testDriveAliasing ();
 	testOffEnds ();
 	testFreqShiftThroughZero ();
+	testHowl ();
 	testPresetCrossfade ();
 	testPresets ();
 	testLayout ();
