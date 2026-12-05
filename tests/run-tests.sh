@@ -4,7 +4,7 @@
 set -e
 cd "$(dirname "$0")/.."
 OUT="${TMPDIR:-/tmp}/vocalprocessor-tests"
-c++ -std=c++17 -O2 -Wall -Wextra -Isource \
+c++ -std=c++17 -O2 -Wall -Wextra -Isource -DVP_SOURCE_DIR="\"$PWD\"" \
 	source/VocalProcessorDsp.cpp source/VocalProcessorParams.cpp \
 	source/VocalProcessorPresets.cpp source/SpeechVocoder.cpp \
 	source/VoiceDetector.cpp source/SpeakerIr.cpp tests/DspTests.cpp -o "$OUT"

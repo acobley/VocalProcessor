@@ -1204,10 +1204,12 @@ static void testHowl ()
 //------------------------------------------------------------------------
 static std::string bundledIr (const char* name)
 {
-	std::string here = __FILE__;
-	const std::size_t slash = here.find_last_of ("/\\");
-	here = (slash == std::string::npos) ? std::string (".") : here.substr (0, slash);
-	return here + "/../resource/speaker-irs/" + name + ".wav";
+#ifdef VP_SOURCE_DIR
+	const std::string root = VP_SOURCE_DIR;
+#else
+	const std::string root = ".";
+#endif
+	return root + "/resource/speaker-irs/" + name + ".wav";
 }
 
 static void testSpeakerIr ()

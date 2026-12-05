@@ -1,8 +1,9 @@
-# Builds the VST3 on macOS and Windows and runs the SDK-free DSP tests on
-# both. The Windows job also signs the plug-in, builds an Inno Setup
-# installer and signs that, and uploads both as artifacts (Actions > the run
-# > Artifacts > VocalProcessor-windows-vst3 / -windows-installer). Mac
-# releases are still built, signed and notarised on the Mac with installer/.
+# Builds the Windows VST3 and runs the SDK-free DSP tests on Windows, signs
+# the plug-in, builds an Inno Setup installer and signs that, and uploads
+# both as artifacts (Actions > the run > Artifacts > VocalProcessor-windows-
+# vst3 / -windows-installer). WINDOWS ONLY: the Mac build, its tests, signing
+# and notarising are all done on the Mac with installer/build-release.sh,
+# and installer/publish-release.sh waits for this run's Windows files.
 # Signing set-up: PORTING-NOTES.md section 12, "Windows installer".
 name: Build
 
@@ -14,11 +15,7 @@ on:
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 

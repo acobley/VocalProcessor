@@ -507,6 +507,11 @@ if(PORT_BUILD_TESTS)
     target_compile_features(${PLUGIN_NAME}Tests PRIVATE cxx_std_17)
     target_include_directories(${PLUGIN_NAME}Tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
     target_compile_options(${PLUGIN_NAME}Tests PRIVATE ${PORT_FINITE_MATH_FLAGS})
+    # Where the tests find resource/ (the bundled IRs). Not from __FILE__:
+    # -ffile-prefix-map above makes that a relative path, which only works
+    # when the tests happen to run from the right folder.
+    target_compile_definitions(${PLUGIN_NAME}Tests PRIVATE
+        VP_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
     if(MSVC)
         target_compile_options(${PLUGIN_NAME}Tests PRIVATE /utf-8)
     endif()
