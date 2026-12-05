@@ -20,6 +20,8 @@
 #include "public.sdk/source/vst/vstguieditor.h"
 #include "vstgui/vstgui.h"
 
+#include <complex>
+#include <string>
 #include <vector>
 
 namespace VocalProcessor {
@@ -29,6 +31,7 @@ class Controller;
 namespace Panel {
 class Scope;
 class PresetDisplay;
+class IrPanel;
 }
 
 //------------------------------------------------------------------------
@@ -51,11 +54,16 @@ public:
 private:
 	void refresh ();
 	void updateResponse ();
+	void chooseIr ();
+	void updateIrPanel ();
 
 	Controller* mController;
 	std::vector<VSTGUI::CControl*> mControls;
 	Panel::Scope* mScope = nullptr;
 	Panel::PresetDisplay* mPreset = nullptr;
+	Panel::IrPanel* mIrPanel = nullptr;
+	int mIrRevision = -1;
+	std::vector<std::complex<double>> mIrResponse;   // at the screen's points
 	double mShown[kNumParams];
 	bool mResponseValid = false;
 	VSTGUI::SharedPointer<VSTGUI::CVSTGUITimer> mTimer;

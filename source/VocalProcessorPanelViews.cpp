@@ -768,5 +768,112 @@ void PresetDisplay::onMouseDownEvent (MouseDownEvent& event)
 }
 
 //------------------------------------------------------------------------
+// IrPanel
+//------------------------------------------------------------------------
+namespace {
+constexpr CCoord kIrButtonH = 20.;
+constexpr CCoord kIrGap = 8.;
+} // namespace
+
+IrPanel::IrPanel (const CRect& size)
+: CView (size)
+{
+}
+
+std::vector<std::string> IrPanel::wrap (const std::string& name, double width, int maxLines)
+{
+	std::vector<std::string> lines;
+	std::string line, word;
+	const auto fits = [width] (const std::string& s) { return Lettering::width (s, Layout::kTextScreen) <= width; };
+	const auto flushWord = [&] () {
+		if (word.empty ())
+			return;
+		const std::string joined = line.empty () ? word : line + " " + word;
+		if (fits (joined))
+			line = joined;
+		else
+		{
+			if (! line.empty ())
+				lines.push_back (line);
+			// A word wider than the screen is cut across lines.
+			line.clear ();
+			for (char ch : word)
+			{
+				if (! line.empty () && ! fits (line + ch))
+				{
+					lines.push_back (line);
+					line.clear ();
+				}
+				line += ch;
+			}
+		}
+		word.clear ();
+	};
+	for (char ch : name)
+	{
+		if (ch == ' ')
+			flushWord ();
+		else
+			word += ch;
+	}
+	flushWord ();
+	if (! line.empty ())
+		lines.push_back (line);
+	if (static_cast<int> (lines.size ()) > maxLines)
+	{
+		lines.resize (static_cast<std::size_t> (maxLines));
+		std::string& last = lines.back ();
+		while (! last.empty () && ! fits (last + ".."))
+			last.pop_back ();
+		last += "..";
+	}
+	return lines;
+}
+
+void IrPanel::draw (CDrawContext* context)
+{
+	const CRect r = getViewSize ();
+	context->setDrawMode (kAntiAliasing | kNonIntegralMode);
+
+	// The label under it all, as a knob's.
+	const CCoord labelY = r.bottom - Layout::kKnobLabelH / 2.;
+	drawLettering (context, "IR FILE", Layout::kTextLabel, Palette::kInk, (r.left + r.right) / 2., labelY, Align::Centre);
+
+	// The LOAD button.
+	const CRect button (r.left + 6., labelY - Layout::kKnobLabelH / 2. - 4. - kIrButtonH, r.right - 6.,
+	                    labelY - Layout::kKnobLabelH / 2. - 4.);
+	roundRect (context, button, 3., &Palette::kKnobBody, &Palette::kKnobRim, 1.5);
+	drawLettering (context, "LOAD", Layout::kTextLabel, Palette::kInk, (button.left + button.right) / 2.,
+	               (button.top + button.bottom) / 2., Align::Centre);
+
+	// The screen.
+	const CRect screen (r.left, r.top, r.right, button.top - kIrGap);
+	roundRect (context, screen, 2., &Palette::kScreen, &Palette::kBezelEdge, 1.);
+	drawLettering (context, "SPEAKER IR", Layout::kTextScreen, Palette::kScreenText, (screen.left + screen.right) / 2.,
+	               screen.top + 10., Align::Centre);
+	const std::string text = mName.empty () ? "NO IR" : mName;
+	const double lineH = Layout::kTextScreen.height () + 5.;
+	const int maxLines = std::max (1, static_cast<int> ((screen.getHeight () - 24.) / lineH));
+	const auto lines = wrap (upper (text), screen.getWidth () - 8., maxLines);
+	const CColor& ink = (mActive && ! mName.empty ()) ? Palette::kPhosphor : Palette::kScreenText;
+	double y = (screen.top + 20. + screen.bottom) / 2. - (lines.size () - 1) * lineH / 2.;
+	for (const auto& l : lines)
+	{
+		drawLettering (context, l, Layout::kTextScreen, ink, (screen.left + screen.right) / 2., y, Align::Centre);
+		y += lineH;
+	}
+	setDirty (false);
+}
+
+void IrPanel::onMouseDownEvent (MouseDownEvent& event)
+{
+	if (! event.buttonState.isLeft ())
+		return;
+	if (mOnLoad)
+		mOnLoad ();
+	event.consumed = true;
+}
+
+//------------------------------------------------------------------------
 } // namespace Panel
 } // namespace VocalProcessor

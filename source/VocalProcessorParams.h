@@ -41,7 +41,7 @@ using ParamID = std::uint32_t;
 // id that moves loads a saved project's value into the wrong control.
 // 0-61 are the design's chain, 62-70 the additions from its emulation
 // check, 71-72 the second ("robot") vocoder mode, 73-74 the megaphone's
-// feedback howl.
+// feedback howl, 75 the speaker's impulse-response mode.
 //------------------------------------------------------------------------
 enum Param : ParamID
 {
@@ -156,6 +156,12 @@ enum Param : ParamID
 	kHowl,              // 73
 	kHowlPitch,         // 74
 
+	//--------------------------------------------------------------------
+	// The speaker: its modelled cone and box, or a loaded impulse
+	// response (the IR itself is in the state, not a parameter).
+	//--------------------------------------------------------------------
+	kSpeakerType,       // 75
+
 	kNumParams
 };
 
@@ -229,6 +235,7 @@ enum VocoderMode { kVocoderLpc, kVocoderRobot };
 // The "off" ends. Kept here, beside the table, so the DSP's notion of
 // neutral cannot drift from the defaults.
 //------------------------------------------------------------------------
+constexpr int kSpeakerModel = 0, kSpeakerIr = 1;
 constexpr double kCutOffLow   = 20.0;      // a low cut at 20 Hz is off
 constexpr double kCutOffHigh  = 20000.0;   // a high cut at 20 kHz is off
 constexpr double kLevelOffDb  = -90.0;     // hiss, hum, whistle, crackle, beep, echo

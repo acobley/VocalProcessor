@@ -12,6 +12,7 @@
 #include "pluginterfaces/base/ustring.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <string>
 
@@ -65,6 +66,8 @@ void PLUGIN_API Editor::close ()
 	mControls.clear ();
 	mScope = nullptr;
 	mPreset = nullptr;
+	mIrPanel = nullptr;
+	mIrRevision = -1;
 	mResponseValid = false;
 	if (frame != nullptr)
 	{
@@ -99,6 +102,13 @@ void Editor::buildViews (CFrame* target)
 		mScope->setLegend ("20 HZ", "20 KHZ");
 		mScope->setReference ((0.0 - kResponseBottomDb) / (kResponseTopDb - kResponseBottomDb));
 		frame->addView (mScope);
+	}
+
+	// The speaker IR's screen and LOAD button.
+	{
+		mIrPanel = new Panel::IrPanel (toCRect (irPanel ()));
+		mIrPanel->setOnLoad ([this] () { chooseIr (); });
+		frame->addView (mIrPanel);
 	}
 
 	Controller* controller = mController;
@@ -158,7 +168,14 @@ void Editor::updateResponse ()
 	double freqs[kResponsePoints], db[kResponsePoints];
 	for (int i = 0; i < kResponsePoints; ++i)
 		freqs[i] = kResponseMinHz * std::pow (kResponseMaxHz / kResponseMinHz, static_cast<double> (i) / (kResponsePoints - 1));
-	chainResponse (internal, kDisplayRate, freqs, kResponsePoints, db);
+	if (mController->irSource ().empty ())
+		mIrResponse.clear ();
+	else if (mIrResponse.size () != static_cast<std::size_t> (kResponsePoints))
+	{
+		mIrResponse.resize (static_cast<std::size_t> (kResponsePoints));
+		irResponse (mController->irSource (), freqs, kResponsePoints, mIrResponse.data ());
+	}
+	chainResponse (internal, kDisplayRate, freqs, kResponsePoints, db, mIrResponse.empty () ? nullptr : mIrResponse.data ());
 
 	std::vector<float> curve (kResponsePoints);
 	double peak = -1000.0;
@@ -209,6 +226,13 @@ void Editor::refresh ()
 	}
 
 	bool changed = ! mResponseValid;
+	if (mController->irRevision () != mIrRevision)
+	{
+		mIrRevision = mController->irRevision ();
+		mIrResponse.clear ();
+		changed = true;
+	}
+	updateIrPanel ();
 	for (ParamID id = 0; id < kNumParams; ++id)
 	{
 		const double v = mController->getParamNormalized (id);
@@ -233,6 +257,56 @@ void Editor::refresh ()
 			mPreset->setModified (edited);
 		}
 	}
+}
+
+//------------------------------------------------------------------------
+// The speaker IR: a file dialog, the file read here on the UI thread, and
+// the IR handed to the controller, which sends it to the processor.
+//------------------------------------------------------------------------
+void Editor::chooseIr ()
+{
+	if (frame == nullptr)
+		return;
+	auto* selector = CNewFileSelector::create (frame, CNewFileSelector::kSelectFile);
+	if (selector == nullptr)
+		return;
+	selector->setTitle ("Load a speaker impulse response");
+	selector->addFileExtension (CFileExtension ("WAV", "wav"));
+	selector->addFileExtension (CFileExtension ("AIFF", "aif"));
+	selector->addFileExtension (CFileExtension ("AIFF", "aiff"));
+#if defined(__APPLE__)
+	// Where the bundled IRs are installed, if they are.
+	if (const char* home = std::getenv ("HOME"))
+		selector->setInitialDirectory ((std::string (home) + "/Library/Audio/Impulse Responses/VocalProcessor").c_str ());
+#endif
+	// The dialog may outlive this editor (the host can close it while the
+	// dialog is up), so the callback holds the controller, not the editor;
+	// the editor's timer picks the change up from irRevision().
+	Controller* controller = mController;
+	controller->addRef ();
+	selector->run ([controller] (CNewFileSelector* s) {
+		if (s->getNumSelectedFiles () >= 1)
+		{
+			IrSource ir;
+			std::string error;
+			if (readIrFile (s->getSelectedFile (0), ir, error))
+				controller->loadIr (ir);
+			else
+				controller->setIrError ("CANNOT LOAD: " + error);
+		}
+		controller->release ();
+	});
+	selector->forget ();
+}
+
+void Editor::updateIrPanel ()
+{
+	if (mIrPanel == nullptr || mController == nullptr)
+		return;
+	const bool active = static_cast<int> (kParams[kSpeakerType].toPlain (mController->getParamNormalized (kSpeakerType)) + 0.5) == kSpeakerIr;
+	mIrPanel->setActive (active);
+	const std::string& error = mController->irError ();
+	mIrPanel->setName (! error.empty () ? error : irDisplayName (mController->irSource ()));
 }
 
 //------------------------------------------------------------------------

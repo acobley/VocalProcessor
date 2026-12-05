@@ -2,7 +2,8 @@
 // VocalProcessor - the parameter table
 //
 // Transcribed from the design's parameter table (ids 0-70) and extended
-// by two (71-72), then by the feedback howl (73-74). Every default is the neutral value. Do not change a
+// by two (71-72), then by the feedback howl (73-74) and the speaker IR
+// mode (75). Every default is the neutral value. Do not change a
 // range or a default without asking what it does to saved projects: the
 // host stores NORMALISED values, so a changed range moves every saved
 // setting.
@@ -26,6 +27,7 @@ const char* const kBeepNames[]    = { "End", "Start and end" };
 const char* const kFillNames[]    = { "Silence", "Noise", "Hold" };
 const char* const kModeNames[]    = { "LPC", "Robot" };
 const char* const kOffOnNames[]   = { "Off", "On" };
+const char* const kSpeakerTypeNames[] = { "Model", "IR" };
 
 constexpr ParamType F = ParamType::Float;
 constexpr ParamType E = ParamType::Enum;
@@ -128,6 +130,8 @@ const ParamDef kParams[kNumParams] =
 
 	{ kHowl,            "Howl",               "%",     F, L,     0.0,    100.0,      0.0,      0.0,    1.0,  nullptr,      0, "Off",   false },
 	{ kHowlPitch,       "Howl Pitch",         "Hz",    F, G,   500.0,   4000.0,   1500.0,    500.0, 4000.0,  nullptr,      0, nullptr, false },
+
+	{ kSpeakerType,     "Speaker Type",       "",      E, L,     0.0,      1.0,      0.0,      0.0,    1.0,  kSpeakerTypeNames, 1, nullptr, false },
 };
 
 namespace {

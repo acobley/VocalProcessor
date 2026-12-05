@@ -181,6 +181,7 @@ struct Dsp::Channel
 	OnePoleLowPass hornDamp;
 	DelayLine howl;
 	Biquad howlBand;
+	IrConvolver ir;
 	void resetHowl () { howl.reset (); howlBand.reset (); }
 	Biquad postLow, postHigh;
 	DelayLine echo;
@@ -214,6 +215,7 @@ struct Dsp::Channel
 		horn.reset ();
 		hornDamp.reset ();
 		resetHowl ();
+		ir.reset ();
 		postLow.reset ();
 		postHigh.reset ();
 		echo.reset ();
@@ -275,6 +277,7 @@ void Dsp::setSampleRate (double fs)
 		ch.wobble.allocate (static_cast<int> (kMaxWobbleDelayMs * 0.001 * fs) + 8);
 		ch.horn.allocate (static_cast<int> (kMaxHornMs * 0.001 * fs) + 8);
 		ch.howl.allocate (static_cast<int> (kMaxHowlMs * 0.001 * fs) + 8);
+		ch.ir.allocate (fs);
 		ch.echo.allocate (static_cast<int> (kMaxEchoMs * 0.001 * fs) + 8);
 		const double stretch = (c == 1) ? 1.037 : 1.0;
 		for (int i = 0; i < 4; ++i)
@@ -472,6 +475,9 @@ void Dsp::settleFades ()
 	put (mPostLowFade, mSmooth[kPostLowCut].target () > kCutOffLow);
 	put (mPostHighFade, mSmooth[kPostHighCut].target () < kCutOffHigh);
 	put (mShiftFade, mSmooth[kFreqShift].target () != 0.0);
+	mIr = mIrNext;
+	put (mIrFade, stepped (kSpeakerType) == kSpeakerIr && usableIr (mIr));
+	mIrRunning = false;   // so the convolver is cleared before it is heard
 	mDriveFade = (mSmooth[kDrive].target () > 0.0 || mSmooth[kBias].target () != 0.0) ? 1.0 : 0.0;
 	mDriveRunning = false;   // so its state is cleared on the first sample
 }
@@ -513,6 +519,14 @@ void Dsp::controlStep ()
 	mDropoutsOn = sm (kDropouts) > 0.0 || mDropRemaining > 0 || mDropGain < 1.0;
 	mWobbleOn = sm (kWobbleDepth) > 0.0;
 	mSpeakerOn = sm (kSpeakerAmount) > 0.0;
+	// A new IR waits for the old one to fade out to the model, then comes
+	// in from cleared state.
+	if (mIrNext != mIr && (mIrFade.gain <= 0.0 || ! mSpeakerOn))
+	{
+		mIr = mIrNext;
+		mIrRunning = false;
+	}
+	mIrWant = stepped (kSpeakerType) == kSpeakerIr && usableIr (mIr) && mIr == mIrNext;
 	mHornOn = mSpeakerOn && sm (kHornLength) > 0.0;
 	mHowlOn = sm (kHowl) > 0.0;
 	mPostLowOn = sm (kPostLowCut) > kCutOffLow;
@@ -1543,10 +1557,30 @@ void Dsp::process (const float* const* in, int inChannels,
 			}
 			else
 				mHowlRunning = false;
+			if (! mSpeakerOn)
+				mIrRunning = false;
 
 			// Speaker.
 			if (mSpeakerOn)
 			{
+				// The IR stands in for the modelled cone and box, with a
+				// 5 ms fade either way; the model keeps running under it.
+				const bool irRun = mIrFade.running (mIrWant) && usableIr (mIr);
+				if (irRun)
+				{
+					if (! mIrRunning)
+					{
+						for (auto& ch : mCh)
+							ch.ir.reset ();
+						mIrRunning = true;
+					}
+					mIrFade.advance (mIrWant, mBlockFadeStep);
+				}
+				else
+				{
+					mIrRunning = false;
+					mIrFade.gain = 0.0;
+				}
 				for (int c = 0; c < 2; ++c)
 				{
 					Channel& ch = mCh[static_cast<std::size_t> (c)];
@@ -1555,6 +1589,8 @@ void Dsp::process (const float* const* in, int inChannels,
 					if (modesOn)
 						s = ch.spkMode[1].process (ch.spkMode[0].process (s));
 					s = ch.spkLow.process (s);
+					if (irRun)
+						s = mIrFade.mix (s, ch.ir.process (*mIr, c, x[c]));
 					if (rattle > 0.0)
 					{
 						// Cone break-up: noise riding on whatever exceeds a
@@ -1709,8 +1745,10 @@ void Dsp::process (const float* const* in, int inChannels,
 //------------------------------------------------------------------------
 // The panel's response screen.
 //------------------------------------------------------------------------
-void chainResponse (const double* p, double fs, const double* freqs, int count, double* outDb)
+void chainResponse (const double* p, double fs, const double* freqs, int count, double* outDb,
+                    const std::complex<double>* irResponse)
 {
+	const bool useIr = irResponse != nullptr && static_cast<int> (p[kSpeakerType] + 0.5) == kSpeakerIr;
 	Biquad low[4], high[4], honk, spkHigh, spkBox, spkMode[2], spkLow, postLow, postHigh;
 	const int lowSlope = static_cast<int> (p[kLowCutSlope] + 0.5);
 	const int highSlope = static_cast<int> (p[kHighCutSlope] + 0.5);
@@ -1740,6 +1778,8 @@ void chainResponse (const double* p, double fs, const double* freqs, int count, 
 			std::complex<double> s = spkHigh.response (fs, f) * spkBox.response (fs, f) * spkLow.response (fs, f);
 			if (p[kSpeakerModes] > 0.0)
 				s *= spkMode[0].response (fs, f) * spkMode[1].response (fs, f);
+			if (useIr)
+				s = irResponse[i];
 			h *= 1.0 + amount * (s - 1.0);
 		}
 		if (p[kPostLowCut] > kCutOffLow)

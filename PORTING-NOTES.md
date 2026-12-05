@@ -30,7 +30,7 @@ projects.
 | AU | `aufx VoPr AECo`, name `AE Cobley: VocalProcessor` | `resource/au-info.plist` |
 | Bundle ids | `audio.vocalprocessor.vst3`, `audio.vocalprocessor.audiounit` | `CMakeLists.txt` |
 | VST3 vendor | `AE Cobley` (no full stops - REAPER cuts an AU name at one) | `version.h`, `CMakeLists.txt` |
-| Parameter ids | 0-74, plus `kBypass` 1000 and `kProgram` 1001 | `source/VocalProcessorParams.h` - **append, never insert** |
+| Parameter ids | 0-75, plus `kBypass` 1000 and `kProgram` 1001 | `source/VocalProcessorParams.h` - **append, never insert** |
 | Preset list id | 1 | `VocalProcessorIDs.h` |
 
 ## 3. Structure
@@ -157,6 +157,23 @@ Choices the design left open, and what was chosen:
   limiter inside the loop holds the ring under -6 dBFS. Off by default and
   in every preset; cleared when it starts from Off and when fully
   bypassed. Tested by `testHowl` at 44.1-192 kHz.
+- **Speaker IR** (added 5 Dec 2026, id 75 Speaker Type: Model / IR;
+  `source/SpeakerIr.*`): a WAV or AIFF (PCM 8-32 bit, float, AIFC
+  sowt/fl32/fl64; first two channels; cut at 0.5 s) replaces the modelled
+  cone and box - rattle and horn still follow, Speaker Amount still
+  blends. The editor reads the file, the controller sends it to the
+  processor as one binary IMessage, and the IR's samples go into the
+  session after the preset index (appended, so older builds still read
+  new sessions). The processor resamples it to the host rate
+  (windowed sinc), normalises it to 0 dB over 100 Hz-8 kHz, and
+  convolves with ZERO LATENCY: 64 direct taps, then 64- and 1024-sample
+  FFT partitions, each starting as many taps in as its block delays.
+  Kernels are built off the audio thread and handed over by pointer; one
+  is freed only after the audio thread acknowledges a newer one. Model
+  <-> IR, and swapping IRs while heard, fade through the model over 5 ms
+  each way. Two modelled IRs ship in `resource/speaker-irs/` (made by
+  `tools/make-speaker-irs.cpp`). The response screen shows the IR's
+  response when Type is IR. Tested by `testSpeakerIr`.
 - **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
   with Box; box colour a peak at `5000 / size` Hz, up to +9 dB; top end a
   low pass at `9000 (10 / size)^0.4` Hz. Modes add two peaks at
@@ -287,9 +304,9 @@ the card's figure.
   preset change the crossfade hides it.
 - **Only the Drive is oversampled.** The ring modulator, frequency shifter and
   codec are not; the codec's aliasing is its point.
-- From the design's own list: no station-bleed sidechain, no speaker
-  impulse-response loader. (The megaphone feedback howl was added on
-  5 Dec 2026: Howl and Howl Pitch, ids 73-74, in the SPEAKER section.)
+- From the design's own list: no station-bleed sidechain. (The megaphone
+  feedback howl was added on 5 Dec 2026, ids 73-74, and the speaker
+  impulse-response loader the same day, id 75 - see the Speaker notes.)
 - The talk gate's thresholds are fixed, not parameters.
 
 Cleared 5 Dec 2026: "the LPC vocoder runs about 5 dB quiet at 96 kHz" was

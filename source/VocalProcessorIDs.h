@@ -44,4 +44,15 @@ static const char* const kProgramRequestMessage = "VocalProcessorProgramRequest"
 static const char* const kProgramMessage        = "VocalProcessorProgram";
 static const char* const kProgramAttribute      = "Index";
 
+//------------------------------------------------------------------------
+// THE SPEAKER IR, controller -> processor, once per load. The editor reads
+// the file; the controller sends the IR in its session form (serialiseIr,
+// SpeakerIr.h) as one binary attribute, and keeps a copy for the panel's
+// name and response screen. An empty attribute clears the IR. The
+// processor builds the kernel on the UI thread and hands it to the audio
+// thread by pointer (see Processor::publishIr).
+//------------------------------------------------------------------------
+static const char* const kIrMessage   = "VocalProcessorSpeakerIr";
+static const char* const kIrAttribute = "Ir";
+
 } // namespace VocalProcessor

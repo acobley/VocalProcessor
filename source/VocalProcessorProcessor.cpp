@@ -29,6 +29,11 @@ namespace {
 //   double value[count]     normalised, in ParamID order
 //   int32  bypass (0 or 1)
 //   int32  factory preset index last chosen (display only)
+//   int32  speaker IR bytes that follow (0 = none)      - added 5 Dec 2026
+//   bytes  the speaker IR in its session form (serialiseIr, SpeakerIr.h)
+//
+// The IR is appended rather than versioned: an older build reads what it
+// knows and ignores the rest, and a stream without it means no IR.
 //
 // A SHORT STREAM - one written by an older build with fewer parameters -
 // leaves everything it does not mention at its DEFAULT. Not doing that is
@@ -79,7 +84,83 @@ tresult PLUGIN_API Processor::setActive (TBool state)
 		pushAllToDsp ();
 		mDsp.reset ();
 	}
+	{
+		std::lock_guard<std::mutex> lock (mIrMutex);
+		mProcessing = state != 0;
+		if (! mProcessing)
+		{
+			// No audio now: whatever was waiting goes in, and every older
+			// kernel can go.
+			if (IrKernel* k = mIrPending.exchange (nullptr))
+				mDsp.setIr (k->empty () ? nullptr : k);
+			mDsp.applyIrNow ();
+			if (! mIrKernels.empty ())
+				mIrAck = mIrKernels.back ()->generation;
+			freeRetiredIr ();
+		}
+	}
 	return AudioEffect::setActive (state);
+}
+
+//------------------------------------------------------------------------
+tresult PLUGIN_API Processor::terminate ()
+{
+	{
+		std::lock_guard<std::mutex> lock (mIrMutex);
+		mIrPending = nullptr;
+		mDsp.setIr (nullptr);
+		mDsp.applyIrNow ();
+		mIrKernels.clear ();
+	}
+	return AudioEffect::terminate ();
+}
+
+//------------------------------------------------------------------------
+// The speaker IR. All of this runs off the audio thread.
+//------------------------------------------------------------------------
+void Processor::setIrSource (IrSource source)
+{
+	std::lock_guard<std::mutex> lock (mIrMutex);
+	mIrSource = std::move (source);
+	auto kernel = std::make_unique<IrKernel> ();
+	kernel->build (mIrSource, mSampleRate);
+	publishIr (std::move (kernel));
+}
+
+void Processor::rebuildIr ()
+{
+	std::lock_guard<std::mutex> lock (mIrMutex);
+	auto kernel = std::make_unique<IrKernel> ();
+	kernel->build (mIrSource, mSampleRate);
+	publishIr (std::move (kernel));
+}
+
+/** Caller holds mIrMutex. */
+void Processor::publishIr (std::unique_ptr<IrKernel> kernel)
+{
+	kernel->generation = ++mIrGeneration;
+	IrKernel* raw = kernel.get ();
+	mIrKernels.push_back (std::move (kernel));
+	if (mProcessing)
+		mIrPending.store (raw);
+	else
+	{
+		mIrPending = nullptr;
+		mDsp.setIr (raw->empty () ? nullptr : raw);
+		mDsp.applyIrNow ();
+		mIrAck = raw->generation;
+	}
+	freeRetiredIr ();
+}
+
+/** Caller holds mIrMutex. Everything older than what the audio thread
+    has finished switching to is no longer referenced. */
+void Processor::freeRetiredIr ()
+{
+	const std::uint64_t ack = mIrAck.load ();
+	mIrKernels.erase (std::remove_if (mIrKernels.begin (), mIrKernels.end (),
+	                                  [ack] (const std::unique_ptr<IrKernel>& k) { return k->generation < ack; }),
+	                  mIrKernels.end ());
 }
 
 //------------------------------------------------------------------------
@@ -87,6 +168,7 @@ tresult PLUGIN_API Processor::setupProcessing (ProcessSetup& setup)
 {
 	mSampleRate = setup.sampleRate;
 	mDsp.setSampleRate (mSampleRate);   // allocates; never on the audio thread
+	rebuildIr ();                       // the IR at the new rate
 
 	const std::size_t frames = static_cast<std::size_t> (std::max<int32> (setup.maxSamplesPerBlock, 1));
 	for (int c = 0; c < 2; ++c)
@@ -209,6 +291,13 @@ tresult PLUGIN_API Processor::process (ProcessData& data)
 
 	applyParameterChanges (data.inputParameterChanges);
 
+	// A new speaker IR from the UI thread: take it by pointer.
+	if (IrKernel* k = mIrPending.exchange (nullptr))
+	{
+		mDsp.setIr (k->empty () ? nullptr : k);
+		mIrAudioGeneration = k->generation;
+	}
+
 	// numSamples == 0 is a parameter-only block (a "flush"); there is
 	// nothing more to do.
 	if (data.numSamples <= 0 || data.numOutputs <= 0 || data.outputs == nullptr)
@@ -265,6 +354,10 @@ tresult PLUGIN_API Processor::process (ProcessData& data)
 		}
 	}
 
+	// Once both patches have switched, every older kernel may be freed.
+	if (mDsp.irSettled ())
+		mIrAck.store (mIrAudioGeneration);
+
 	// The noise layer makes sound from silence, so never claim silence.
 	outBus.silenceFlags = 0;
 	return kResultOk;
@@ -301,6 +394,15 @@ tresult PLUGIN_API Processor::setState (IBStream* state)
 		bypass = 0;
 	if (! streamer.readInt32 (program))
 		program = 0;
+	IrSource ir;
+	int32 irBytes = 0;
+	if (streamer.readInt32 (irBytes) && irBytes > 0 && irBytes <= (64 << 20))
+	{
+		std::vector<std::uint8_t> bytes (static_cast<std::size_t> (irBytes));
+		if (streamer.readRaw (bytes.data (), irBytes) == irBytes)
+			deserialiseIr (bytes.data (), bytes.size (), ir);
+	}
+	setIrSource (std::move (ir));
 
 	std::memcpy (mParams, values, sizeof (mParams));
 	mBypass = bypass != 0;
@@ -327,6 +429,17 @@ tresult PLUGIN_API Processor::notify (IMessage* message)
 		}
 		return kResultOk;
 	}
+	if (std::strcmp (message->getMessageID (), kIrMessage) == 0)
+	{
+		const void* data = nullptr;
+		uint32 size = 0;
+		IrSource ir;
+		if (message->getAttributes ()->getBinary (kIrAttribute, data, size) == kResultOk && size > 0)
+			if (! deserialiseIr (static_cast<const std::uint8_t*> (data), size, ir))
+				return kResultFalse;
+		setIrSource (std::move (ir));
+		return kResultOk;
+	}
 	return AudioEffect::notify (message);
 }
 
@@ -343,6 +456,14 @@ tresult PLUGIN_API Processor::getState (IBStream* state)
 		streamer.writeDouble (mParams[id]);
 	streamer.writeInt32 (mBypass ? 1 : 0);
 	streamer.writeInt32 (mProgram.load ());
+	std::vector<std::uint8_t> ir;
+	{
+		std::lock_guard<std::mutex> lock (mIrMutex);
+		ir = serialiseIr (mIrSource);
+	}
+	streamer.writeInt32 (static_cast<int32> (ir.size ()));
+	if (! ir.empty ())
+		streamer.writeRaw (ir.data (), static_cast<int32> (ir.size ()));
 	return kResultOk;
 }
 

@@ -28,10 +28,12 @@
 #pragma once
 
 #include "DspBlocks.h"
+#include "SpeakerIr.h"
 #include "SpeechVocoder.h"
 #include "VocalProcessorParams.h"
 #include "VoiceDetector.h"
 
+#include <complex>
 #include <initializer_list>
 #include <vector>
 
@@ -99,6 +101,16 @@ public:
 	void snapToTargets ();
 
 	void setBypass (bool bypass) { mBypass = bypass; }
+
+	/** The speaker IR to use (null for none). The kernel must outlive its
+	    use: it is in use until irSettled() says the switch is done. A
+	    kernel built at another rate is ignored. Switching while the IR is
+	    heard fades to the model and back (5 ms each way). */
+	void setIr (const IrKernel* kernel) { mIrNext = kernel; }
+	bool irSettled () const { return mIr == mIrNext; }
+	/** Switch to the asked-for IR now, without a fade - only while no
+	    audio runs. */
+	void applyIrNow () { mIr = mIrNext; mIrRunning = false; mIrFade.gain = 0.0; }
 
 	/** `in` may be null (silence in) and so may any channel pointer.
 	    Channels beyond the second are left alone. Never allocates. */
@@ -204,6 +216,14 @@ private:
 	// is two allpass chains, so even unshifted it is a phase-smeared copy.
 	BlockFade mShiftFade;
 	bool mShiftWant = false;
+
+	// The speaker IR: the kernel in use, the one asked for, and the fade
+	// between the modelled speaker and the IR.
+	const IrKernel* mIr = nullptr;
+	const IrKernel* mIrNext = nullptr;
+	BlockFade mIrFade;
+	bool mIrWant = false, mIrRunning = false;
+	bool usableIr (const IrKernel* k) const { return k != nullptr && ! k->empty () && k->sampleRate () == mFs; }
 	bool mCodecAaRun = false;    // the anti-alias filters stay in while the codec fades out
 	bool mLowCutWant = false, mHighCutWant = false, mCodecWant = false;
 	bool mPostLowWant = false, mPostHighWant = false;
@@ -246,6 +266,10 @@ public:
 	/** A single parameter: to the live patch (and any preset waiting). */
 	void setNormalized (ParamID id, double normalized);
 	void setBypass (bool bypass);
+	/** The speaker IR, to both patches. See Dsp::setIr. */
+	void setIr (const IrKernel* kernel) { for (auto& d : mDsp) d.setIr (kernel); }
+	bool irSettled () const { return mDsp[0].irSettled () && mDsp[1].irSettled (); }
+	void applyIrNow () { for (auto& d : mDsp) d.applyIrNow (); }
 
 	/** Every parameter, normalised - a preset. Crossfades if audio has
 	    run since the last reset, otherwise applies at once. */
@@ -293,8 +317,11 @@ private:
     INTERNAL parameter values `p` (indexed by Param). It designs its
     filters with the same functions the chain does, so the picture is the
     sound's. Drive, codec, noise and space are not linear, and are not in
-    it. SDK-free, so the tests can check it against the chain. */
-void chainResponse (const double* p, double fs, const double* freqs, int count, double* outDb);
+    it. With Speaker Type at IR and `irResponse` given (the IR's response
+    at each of `freqs`, see SpeakerIr.h), that stands in for the modelled
+    speaker. SDK-free, so the tests can check it against the chain. */
+void chainResponse (const double* p, double fs, const double* freqs, int count, double* outDb,
+                    const std::complex<double>* irResponse = nullptr);
 
 //------------------------------------------------------------------------
 } // namespace VocalProcessor

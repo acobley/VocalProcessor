@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "SpeakerIr.h"
 #include "VocalProcessorParams.h"
 
 #include "public.sdk/source/vst/vsteditcontroller.h"
@@ -44,7 +45,24 @@ public:
 	void requestProgram ();
 	Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
 
+	/** A speaker IR the editor has read: to the processor, into the
+	    session, and the speaker switched to it (Speaker Type to IR, and
+	    Speaker Amount to 100 % if it was off, so the load is heard). */
+	void loadIr (const IrSource& ir);
+	const IrSource& irSource () const { return mIrSource; }
+	/** Changes whenever the IR does, so the editor knows to redraw. */
+	int irRevision () const { return mIrRevision; }
+	/** Why the last file would not load ("" once one has). */
+	void setIrError (const std::string& error) { mIrError = error; ++mIrRevision; }
+	const std::string& irError () const { return mIrError; }
+
 private:
+	void sendIr ();
+	void setParameterFromUi (Steinberg::Vst::ParamID id, double normalized);
+	IrSource mIrSource;
+	std::string mIrError;
+	int mIrRevision = 0;
+
 	/** Show preset `index` on every parameter, without performEdit - the
 	    processor applies the same preset from the same table itself. */
 	void showPreset (int index);

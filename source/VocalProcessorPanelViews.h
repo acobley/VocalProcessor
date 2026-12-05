@@ -16,6 +16,8 @@
 //   Scope          a small OLED: true black, a dot grid, a green trace.
 //   PresetDisplay  new: the factory preset, < name >, on an OLED in the
 //                  header. Click the arrows to step, the name for a menu.
+//   IrPanel        new: the speaker IR's name on a small OLED, and a LOAD
+//                  button under it. A click anywhere asks for the file.
 //
 // THE SAME RULES AS R2SYNTH. No bitmaps: everything is paths, the
 // lettering included. And no numbers made here: every reading comes in
@@ -201,6 +203,32 @@ private:
 
 	std::vector<std::string> mNames;
 	bool mModified = false;
+};
+
+//------------------------------------------------------------------------
+/** THE SPEAKER IR: its name, wrapped, on a small OLED ("NO IR" when none,
+    the error when a file would not load), a LOAD button and the label.
+    A click calls `onLoad`; the editor runs the file dialog. */
+class IrPanel : public VSTGUI::CView
+{
+public:
+	explicit IrPanel (const VSTGUI::CRect& size);
+
+	void setName (const std::string& name) { if (name != mName) { mName = name; invalid (); } }
+	void setActive (bool active) { if (active != mActive) { mActive = active; invalid (); } }
+	void setOnLoad (std::function<void ()> onLoad) { mOnLoad = std::move (onLoad); }
+
+	void draw (VSTGUI::CDrawContext* context) override;
+	void onMouseDownEvent (VSTGUI::MouseDownEvent& event) override;
+	CLASS_METHODS (IrPanel, VSTGUI::CView)
+
+	/** The name broken into lines that fit `width` at the screen's size. */
+	static std::vector<std::string> wrap (const std::string& name, double width, int maxLines);
+
+private:
+	std::string mName;
+	bool mActive = false;   // Speaker Type is IR: the name lit, not dimmed
+	std::function<void ()> mOnLoad;
 };
 
 //------------------------------------------------------------------------

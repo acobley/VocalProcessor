@@ -492,6 +492,7 @@ if(PORT_BUILD_TESTS)
         source/VocalProcessorPresets.cpp
         source/SpeechVocoder.cpp
         source/VoiceDetector.cpp
+        source/SpeakerIr.cpp
         tests/DspTests.cpp
     )
     target_compile_features(${PLUGIN_NAME}Tests PRIVATE cxx_std_17)

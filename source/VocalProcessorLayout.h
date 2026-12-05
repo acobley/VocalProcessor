@@ -62,8 +62,10 @@ constexpr int kRows = 3;                // cell rows in every section
 constexpr int kSectionHeight = kSectionTitleBand + kRows * kCellH + kSectionPadBottom;
 constexpr int kRowTop[2] = { kHeaderHeight + 12, kHeaderHeight + 12 + kSectionHeight + kRowGap };
 
-/** Columns per section, in panel order. Both rows add up to 16. */
-constexpr int kSectionCols[10] = { 5, 2, 3, 3, 3, 3, 6, 3, 2, 2 };
+/** Columns per section, in panel order. Both rows add up to 17: the
+    SPEAKER grew a fourth column for its impulse response, and the
+    PRE-FILTER a sixth, which widens the response screen. */
+constexpr int kSectionCols[10] = { 6, 2, 3, 3, 3, 3, 6, 4, 2, 2 };
 
 constexpr int rowWidth (int firstSection)
 {
@@ -175,6 +177,7 @@ constexpr const char* kMains[]   = { "50", "60" };
 constexpr const char* kWhen[]    = { "END", "BOTH" };
 constexpr const char* kMode[]    = { "LPC", "ROBOT" };
 constexpr const char* kBypass[]  = { "IN", "OUT" };
+constexpr const char* kSpeakerType[] = { "MODEL", "IR" };
 } // namespace Names
 
 constexpr Kind K = Kind::Knob;
@@ -263,6 +266,7 @@ constexpr Control kControls[] = {
 	{ kRattle,          "RATTLE",    7, 0, 2, 1, K, false, nullptr },
 	{ kHowl,            "HOWL",      7, 1, 2, 1, K, false, nullptr },
 	{ kHowlPitch,       "HOWL PITCH",7, 2, 2, 1, K, false, nullptr },
+	{ kSpeakerType,     "TYPE",      7, 3, 0, 1, S, false, Names::kSpeakerType, 10 },
 
 	// SPACE (with the post-filter, which sits just before it)
 	{ kPostLowCut,      "POST LO",   8, 0, 0, 1, K, false, nullptr },
@@ -389,10 +393,18 @@ inline int selectorPositionAt (const Selector& s, double x, double y)
 //------------------------------------------------------------------------
 // The screen and the header
 //------------------------------------------------------------------------
+/** The speaker IR's own screen and LOAD button: the SPEAKER's fourth
+    column, under its TYPE selector. */
+inline Rect irPanel ()
+{
+	const Rect a = cellRect (7, 3, 1), b = cellRect (7, 3, 2);
+	return { a.left + 4, a.top + 6, a.right - 4, b.bottom - 8 };
+}
+
 /** The response screen, across the PRE-FILTER's first row. */
 inline Rect responseScreen ()
 {
-	const Rect a = cellRect (0, 0, 0, 5);
+	const Rect a = cellRect (0, 0, 0, kSectionCols[0]);
 	return { a.left + 4, a.top + 2, a.right - 4, a.bottom - 10 };
 }
 

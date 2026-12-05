@@ -204,6 +204,44 @@ tresult PLUGIN_API Controller::notify (IMessage* message)
 }
 
 //------------------------------------------------------------------------
+// The speaker IR - see VocalProcessorIDs.h.
+//------------------------------------------------------------------------
+void Controller::loadIr (const IrSource& ir)
+{
+	mIrSource = ir;
+	mIrError.clear ();
+	++mIrRevision;
+	sendIr ();
+	setParameterFromUi (kSpeakerType, kParams[kSpeakerType].toNormalized (kSpeakerIr));
+	if (getParamNormalized (kSpeakerAmount) <= 0.0)
+		setParameterFromUi (kSpeakerAmount, 1.0);
+	// The IR is not a parameter, so nothing above may have changed: tell
+	// the host the project has.
+	if (auto handler = FUnknownPtr<IComponentHandler2> (componentHandler))
+		handler->setDirty (true);
+}
+
+void Controller::sendIr ()
+{
+	if (auto* message = allocateMessage ())
+	{
+		FReleaser releaser (message);
+		message->setMessageID (kIrMessage);
+		const std::vector<std::uint8_t> bytes = serialiseIr (mIrSource);
+		message->getAttributes ()->setBinary (kIrAttribute, bytes.data (), static_cast<uint32> (bytes.size ()));
+		sendMessage (message);
+	}
+}
+
+void Controller::setParameterFromUi (ParamID id, double normalized)
+{
+	beginEdit (id);
+	EditControllerEx1::setParamNormalized (id, normalized);
+	performEdit (id, normalized);
+	endEdit (id);
+}
+
+//------------------------------------------------------------------------
 // The processor's state, read with exactly the processor's layout. A
 // short stream leaves what it does not mention at the default.
 //------------------------------------------------------------------------
@@ -235,6 +273,16 @@ tresult PLUGIN_API Controller::setComponentState (IBStream* state)
 		bypass = 0;
 	if (! streamer.readInt32 (program))
 		program = 0;
+	IrSource ir;
+	int32 irBytes = 0;
+	if (streamer.readInt32 (irBytes) && irBytes > 0 && irBytes <= (64 << 20))
+	{
+		std::vector<std::uint8_t> bytes (static_cast<std::size_t> (irBytes));
+		if (streamer.readRaw (bytes.data (), irBytes) == irBytes)
+			deserialiseIr (bytes.data (), bytes.size (), ir);
+	}
+	mIrSource = std::move (ir);
+	++mIrRevision;
 
 	mRestoring = true;
 	for (ParamID id = 0; id < kNumParams; ++id)

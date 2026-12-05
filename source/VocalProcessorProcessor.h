@@ -13,6 +13,9 @@
 #include "public.sdk/source/vst/vstaudioeffect.h"
 
 #include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <vector>
 
 namespace VocalProcessor {
@@ -46,11 +49,32 @@ public:
 
 	/** Answers the controller's "which preset?" (UI thread). */
 	Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
+	Steinberg::tresult PLUGIN_API terminate () SMTG_OVERRIDE;
 
 private:
 	void applyParameterChanges (Steinberg::Vst::IParameterChanges* changes);
 	void applyPreset (int index);
 	void pushAllToDsp ();
+
+	/** The speaker IR. setIrSource keeps the source (for the session) and
+	    builds its kernel at the current rate; publishIr hands the newest
+	    kernel to the audio thread, which takes it at its next block. A
+	    kernel is freed only once the audio thread has said (mIrAck) that
+	    it has finished switching to a newer one - never on the audio
+	    thread. When not processing, the switch is made directly. */
+	void setIrSource (IrSource source);
+	void rebuildIr ();
+	void publishIr (std::unique_ptr<IrKernel> kernel);
+	void freeRetiredIr ();
+
+	std::mutex mIrMutex;                       // the source and the kernel list
+	IrSource mIrSource;
+	std::vector<std::unique_ptr<IrKernel>> mIrKernels;   // oldest first
+	std::uint64_t mIrGeneration = 0;
+	std::atomic<IrKernel*> mIrPending { nullptr };
+	std::atomic<std::uint64_t> mIrAck { 0 };   // the newest generation fully in use
+	std::uint64_t mIrAudioGeneration = 0;      // audio thread only
+	bool mProcessing = false;
 
 	Engine mDsp;   // two Dsps and the preset crossfade
 	double mParams[kNumParams];   // normalised, what the host sees

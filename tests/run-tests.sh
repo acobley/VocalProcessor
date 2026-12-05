@@ -7,5 +7,5 @@ OUT="${TMPDIR:-/tmp}/vocalprocessor-tests"
 c++ -std=c++17 -O2 -Wall -Wextra -Isource \
 	source/VocalProcessorDsp.cpp source/VocalProcessorParams.cpp \
 	source/VocalProcessorPresets.cpp source/SpeechVocoder.cpp \
-	source/VoiceDetector.cpp tests/DspTests.cpp -o "$OUT"
+	source/VoiceDetector.cpp source/SpeakerIr.cpp tests/DspTests.cpp -o "$OUT"
 "$OUT"

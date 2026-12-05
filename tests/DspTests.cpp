@@ -20,6 +20,7 @@
 //------------------------------------------------------------------------
 
 #include "DenormalGuard.h"
+#include "SpeakerIr.h"
 #include "SpeechVocoder.h"
 #include "VocalProcessorDsp.h"
 #include "VocalProcessorLayout.h"
@@ -244,7 +245,7 @@ static void testParamTable ()
 			for (int i = 0; i <= d.stepCount; ++i)
 				CHECK (d.names[i] != nullptr, "%s name %d", d.title, i);
 	}
-	CHECK (kNumParams == 75, "kNumParams %d", int (kNumParams));
+	CHECK (kNumParams == 76, "kNumParams %d", int (kNumParams));
 	CHECK (kBypass == 1000 && paramDef (kBypass).id == kBypass, "bypass");
 	CHECK (paramDef (999).title[0] == '\0', "an unknown id must map to the empty def");
 
@@ -1197,6 +1198,318 @@ static void testHowl ()
 }
 
 //------------------------------------------------------------------------
+// The speaker impulse response: reading files, the session form, the
+// convolver against a direct sum, its normalisation at every rate, and
+// the IR in the chain - switched in, swapped, and on the response screen.
+//------------------------------------------------------------------------
+static std::string bundledIr (const char* name)
+{
+	std::string here = __FILE__;
+	const std::size_t slash = here.find_last_of ("/\\");
+	here = (slash == std::string::npos) ? std::string (".") : here.substr (0, slash);
+	return here + "/../resource/speaker-irs/" + name + ".wav";
+}
+
+static void testSpeakerIr ()
+{
+	std::printf ("-- speaker IR\n");
+	using Bytes = std::vector<std::uint8_t>;
+	const auto le = [] (Bytes& v, std::uint32_t x, int n) { for (int i = 0; i < n; ++i) v.push_back (std::uint8_t (x >> (8 * i))); };
+	const auto be = [] (Bytes& v, std::uint32_t x, int n) { for (int i = n - 1; i >= 0; --i) v.push_back (std::uint8_t (x >> (8 * i))); };
+	const auto tag = [] (Bytes& v, const char* t) { v.insert (v.end (), t, t + 4); };
+
+	// A 16-bit and a 24-bit PCM WAV, three channels (two kept).
+	for (int bits : { 16, 24 })
+	{
+		const int ch = 3, frames = 100, bps = bits / 8;
+		Bytes v;
+		tag (v, "RIFF"); le (v, 36 + frames * ch * bps, 4); tag (v, "WAVE");
+		tag (v, "LIST"); le (v, 3, 4); v.insert (v.end (), { 1, 2, 3, 0 });   // an odd chunk, padded
+		tag (v, "fmt "); le (v, 16, 4); le (v, 1, 2); le (v, ch, 2); le (v, 44100, 4); le (v, 44100 * ch * bps, 4);
+		le (v, ch * bps, 2); le (v, bits, 2);
+		tag (v, "data"); le (v, frames * ch * bps, 4);
+		for (int f = 0; f < frames; ++f)
+			for (int c = 0; c < ch; ++c)
+			{
+				const double x = (c == 0 ? 0.5 : -0.25) * (f == 0 ? 1.0 : 0.1);
+				le (v, static_cast<std::uint32_t> (static_cast<std::int32_t> (std::lround (x * std::ldexp (1.0, bits - 1)))), bps);
+			}
+		IrSource ir;
+		std::string err;
+		CHECK (parseIrFile (v, ir, err), "%d-bit WAV: %s", bits, err.c_str ());
+		CHECK (ir.channels == 2 && ir.frames () == frames && ir.rate == 44100.0, "%d-bit WAV read %d ch %d frames %.0f Hz",
+		       bits, ir.channels, ir.frames (), ir.rate);
+		CHECK (! ir.samples.empty () && near (ir.samples[0], 0.5, 1e-4) && near (ir.samples[1], -0.25, 1e-4),
+		       "%d-bit WAV samples wrong", bits);
+	}
+
+	// A 16-bit AIFF and a float AIFC at 96 kHz.
+	for (int fl = 0; fl < 2; ++fl)
+	{
+		const int frames = 64, bps = fl ? 4 : 2;
+		Bytes v;
+		tag (v, "FORM"); be (v, 0, 4); tag (v, fl ? "AIFC" : "AIFF");
+		tag (v, "COMM"); be (v, fl ? 22 : 18, 4); be (v, 1, 2); be (v, frames, 4); be (v, fl ? 32 : 16, 2);
+		// 96000 as an 80-bit extended: exponent 16383 + 16, mantissa 96000 << 47.
+		be (v, 16383 + 16, 2); be (v, 0xBB800000u, 4); be (v, 0, 4);
+		if (fl)
+			tag (v, "fl32");
+		tag (v, "SSND"); be (v, 8 + frames * bps, 4); be (v, 0, 4); be (v, 0, 4);
+		for (int f = 0; f < frames; ++f)
+		{
+			const float x = f == 0 ? 0.75f : 0.0f;
+			if (fl)
+			{
+				std::uint32_t u;
+				std::memcpy (&u, &x, 4);
+				be (v, u, 4);
+			}
+			else
+				be (v, static_cast<std::uint32_t> (std::lround (x * 32768.0)), 2);
+		}
+		IrSource ir;
+		std::string err;
+		CHECK (parseIrFile (v, ir, err), "%s: %s", fl ? "AIFC" : "AIFF", err.c_str ());
+		CHECK (ir.channels == 1 && ir.frames () == frames && near (ir.rate, 96000.0, 1e-6) && near (ir.samples[0], 0.75, 1e-4),
+		       "%s read wrong: %d ch %d frames %.1f Hz", fl ? "AIFC" : "AIFF", ir.channels, ir.frames (), ir.rate);
+	}
+
+	// Refusals: not audio, silent, truncated. And the 0.5 s cut.
+	{
+		IrSource ir;
+		std::string err;
+		CHECK (! parseIrFile (Bytes (100, 7), ir, err), "garbage read as audio");
+		IrSource silent;
+		silent.channels = 1;
+		silent.rate = 48000.0;
+		silent.samples.assign (100, 0.0f);
+		CHECK (! parseIrFile (wavFloatBytes (silent), ir, err), "a silent file was accepted");
+		IrSource longOne = silent;
+		longOne.samples.assign (48000, 0.1f);
+		CHECK (parseIrFile (wavFloatBytes (longOne), ir, err) && ir.frames () == 24000, "a 1 s IR kept %d frames", ir.frames ());
+		Bytes cut = wavFloatBytes (longOne);
+		cut.resize (30);
+		CHECK (! parseIrFile (cut, ir, err), "a truncated header was accepted");
+	}
+
+	// The session form round-trips, and refuses damage.
+	{
+		IrSource ir;
+		ir.channels = 2;
+		ir.rate = 44100.0;
+		ir.name = "Test_IR-one";
+		for (int i = 0; i < 200; ++i)
+			ir.samples.push_back (static_cast<float> (std::sin (i * 0.1)));
+		const Bytes bytes = serialiseIr (ir);
+		IrSource back;
+		CHECK (deserialiseIr (bytes.data (), bytes.size (), back), "session form does not read back");
+		CHECK (back.channels == 2 && back.rate == 44100.0 && back.name == ir.name && back.samples == ir.samples,
+		       "session form changed the IR");
+		CHECK (irDisplayName (back) == "TEST IR ONE", "display name '%s'", irDisplayName (back).c_str ());
+		CHECK (! deserialiseIr (bytes.data (), bytes.size () - 1, back) && back.empty (), "a short session IR was accepted");
+		CHECK (serialiseIr (IrSource ()).empty (), "no IR should serialise to nothing");
+	}
+
+	// The convolver is the direct sum, from the first sample (no latency),
+	// at every length either side of its partition edges.
+	{
+		Random rng (77);
+		double worst = 0.0;
+		for (int len : { 1, 63, 64, 65, 1023, 1024, 1025, 2049, 24000 })
+		{
+			IrSource ir;
+			ir.channels = 1;
+			ir.rate = 48000.0;
+			for (int i = 0; i < len; ++i)
+				ir.samples.push_back (static_cast<float> (rng.bipolar () * std::exp (-4.0 * i / len)));
+			ir.samples[0] = 1.0f;
+			IrKernel k;
+			k.build (ir, 48000.0);
+			IrConvolver cv;
+			cv.allocate (48000.0);
+			const auto& h = k.taps (0);
+			std::vector<double> x (5000);
+			for (double& s : x)
+				s = rng.bipolar ();
+			for (int n = 0; n < static_cast<int> (x.size ()); ++n)
+			{
+				double d = 0.0;
+				for (int i = 0; i < static_cast<int> (h.size ()) && i <= n; ++i)
+					d += h[static_cast<std::size_t> (i)] * x[static_cast<std::size_t> (n - i)];
+				worst = std::max (worst, std::fabs (cv.process (k, 0, x[static_cast<std::size_t> (n)]) - d));
+			}
+		}
+		std::printf ("   convolver against the direct sum: worst error %.1e\n", worst);
+		CHECK (worst < 1e-9, "convolver differs from the direct sum by %.2e", worst);
+	}
+
+	// The same IR at any host rate has the same response, at 0 dB over
+	// the voice band.
+	{
+		IrSource radio;
+		std::string err;
+		CHECK (readIrFile (bundledIr ("Transistor Radio"), radio, err), "bundled Transistor Radio: %s", err.c_str ());
+		IrSource horn;
+		CHECK (readIrFile (bundledIr ("PA Horn"), horn, err), "bundled PA Horn: %s", err.c_str ());
+		CHECK (radio.name == "Transistor Radio" && horn.name == "PA Horn", "bundled IR names");
+		double spread = 0.0;
+		for (double f : { 300.0, 1000.0, 2600.0, 4000.0 })
+		{
+			double lo = 1e9, hi = -1e9;
+			for (double fs : { 44100.0, 48000.0, 96000.0, 192000.0 })
+			{
+				IrKernel k;
+				k.build (radio, fs);
+				std::complex<double> h (0.0, 0.0);
+				const auto& t = k.taps (0);
+				for (std::size_t n = 0; n < t.size (); ++n)
+					h += t[n] * std::polar (1.0, -kTwoPi * f * n / fs);
+				const double db = 20.0 * std::log10 (std::abs (h));
+				lo = std::min (lo, db);
+				hi = std::max (hi, db);
+			}
+			spread = std::max (spread, hi - lo);
+		}
+		std::printf ("   Transistor Radio at 44.1-192 kHz: response within %.2f dB\n", spread);
+		CHECK (spread < 0.3, "the IR's response differs by %.2f dB across host rates", spread);
+	}
+
+	// In the chain: a unit impulse as the IR is a wire, so the speaker at
+	// 100 % with it passes the input.
+	const double fs = 48000.0;
+	{
+		IrSource dirac;
+		dirac.channels = 1;
+		dirac.rate = fs;
+		dirac.samples = { 1.0f };
+		IrKernel k;
+		k.build (dirac, fs);
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		setPlain (dsp, kSpeakerAmount, 100);
+		setPlain (dsp, kSpeakerType, kSpeakerIr);
+		dsp.setIr (&k);
+		dsp.snapToTargets ();
+		dsp.reset ();
+		const Stereo in = noiseSignal (fs, 0.5);
+		const Stereo out = run (dsp, in);
+		double worst = 0.0;
+		for (std::size_t i = 0; i < in.l.size (); ++i)
+			worst = std::max (worst, std::fabs (double (out.l[i]) - in.l[i]));
+		CHECK (worst < 1e-6, "a unit-impulse IR is not a wire: off by %.2e", worst);
+	}
+
+	// Switching Model <-> IR, and swapping one IR for another, mid-note:
+	// no click over the steady settings.
+	{
+		IrSource radio, horn;
+		std::string err;
+		readIrFile (bundledIr ("Transistor Radio"), radio, err);
+		readIrFile (bundledIr ("PA Horn"), horn, err);
+		IrKernel kr, kh;
+		kr.build (radio, fs);
+		kh.build (horn, fs);
+		const Stereo in = buzz (fs, 2.0);
+		const int at = static_cast<int> (fs) / 256 * 256;
+		// type: 0 model, 1 IR; kernel a before `at`, b after.
+		const auto render = [&] (int typeA, int typeB, const IrKernel* a, const IrKernel* b) {
+			Dsp dsp;
+			dsp.setSampleRate (fs);
+			setPlain (dsp, kSpeakerAmount, 100);
+			setPlain (dsp, kSpeakerSize, 8);
+			setPlain (dsp, kSpeakerType, typeA);
+			dsp.setIr (a);
+			dsp.snapToTargets ();
+			dsp.reset ();
+			Stereo out;
+			out.l.assign (in.l.size (), 0.0f);
+			out.r.assign (in.r.size (), 0.0f);
+			for (int pos = 0; pos < in.frames (); pos += 256)
+			{
+				if (pos == at)
+				{
+					setPlain (dsp, kSpeakerType, typeB);
+					dsp.setIr (b);
+				}
+				const int n = std::min (256, in.frames () - pos);
+				const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+				float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+				dsp.process (ip, 2, op, 2, n);
+			}
+			return out;
+		};
+		const int from = static_cast<int> (0.5 * fs);
+		const double model = thirdDiffPeak (render (0, 0, &kr, &kr), from, in.frames ());
+		const double radioSteady = thirdDiffPeak (render (1, 1, &kr, &kr), from, in.frames ());
+		const double hornSteady = thirdDiffPeak (render (1, 1, &kh, &kh), from, in.frames ());
+		struct Move { const char* name; int a, b; const IrKernel *ka, *kb; double ref; };
+		const Move moves[] = {
+			{ "Model -> IR",           0, 1, &kr, &kr, std::max (model, radioSteady) },
+			{ "IR -> Model",           1, 0, &kr, &kr, std::max (model, radioSteady) },
+			{ "IR swapped while heard", 1, 1, &kr, &kh, std::max (model, std::max (radioSteady, hornSteady)) },
+		};
+		for (const Move& m : moves)
+		{
+			const Stereo out = render (m.a, m.b, m.ka, m.kb);
+			const double db = 20.0 * std::log10 (thirdDiffPeak (out, at, at + static_cast<int> (0.3 * fs)) / m.ref);
+			std::printf ("   %-24s %+5.1f dB over steady\n", m.name, db);
+			CHECK (allFinite (out), "%s: not finite", m.name);
+			CHECK (db < 3.0, "speaker %s clicks %+.1f dB", m.name, db);
+		}
+
+		// A kernel built at another rate is ignored: the model plays.
+		{
+			IrKernel wrong;
+			wrong.build (radio, 96000.0);
+			const Stereo a = render (1, 1, &wrong, &wrong);
+			const Stereo b = render (0, 0, &kr, &kr);
+			CHECK (identical (a, b), "a kernel at the wrong rate was used");
+		}
+
+		// The response screen with the IR is the chain's.
+		std::complex<double> resp[3];
+		const double freqs[3] = { 700.0, 1500.0, 2600.0 };
+		irResponse (radio, freqs, 3, resp);
+		for (int i = 0; i < 3; ++i)
+		{
+			double p[kNumParams];
+			Dsp d;
+			d.setSampleRate (fs);
+			setPlain (d, kSpeakerAmount, 100);
+			setPlain (d, kSpeakerType, kSpeakerIr);
+			d.setIr (&kr);
+			d.snapToTargets ();
+			d.reset ();
+			for (ParamID id = 0; id < kNumParams; ++id)
+				p[id] = d.parameter (id);
+			double db = 0.0;
+			chainResponse (p, fs, &freqs[i], 1, &db, &resp[i]);
+			Stereo sine;
+			const int n = static_cast<int> (fs);
+			sine.l.resize (static_cast<std::size_t> (n));
+			for (int j = 0; j < n; ++j)
+				sine.l[static_cast<std::size_t> (j)] = static_cast<float> (0.05 * std::sin (kTwoPi * freqs[i] * j / fs));
+			sine.r = sine.l;
+			const Stereo out = run (d, sine);
+			const double measured = rmsDb (out, n / 2) - rmsDb (sine, n / 2);
+			CHECK (std::fabs (measured - db) < 0.3, "IR screen says %.2f dB at %.0f Hz, the chain makes %.2f", db, freqs[i], measured);
+		}
+	}
+
+	// The IR's screen and button sit in the SPEAKER, clear of its controls.
+	{
+		using namespace Layout;
+		const Rect p = irPanel (), s = sectionRect (7);
+		CHECK (p.left >= s.left && p.right <= s.right && p.top >= s.top && p.bottom <= s.bottom, "IR panel outside the SPEAKER");
+		for (const Control& c : kControls)
+		{
+			const Rect o = controlRect (c);
+			CHECK (! (p.left < o.right && o.left < p.right && p.top < o.bottom && o.top < p.bottom), "IR panel overlaps %s", c.label);
+		}
+	}
+}
+
+//------------------------------------------------------------------------
 // The panel's layout: the only way to check it without opening a host.
 //------------------------------------------------------------------------
 static bool inside (const Layout::Box& b, const Layout::Rect& r)
@@ -1321,6 +1634,7 @@ int main ()
 	testOffEnds ();
 	testFreqShiftThroughZero ();
 	testHowl ();
+	testSpeakerIr ();
 	testPresetCrossfade ();
 	testPresets ();
 	testLayout ();
