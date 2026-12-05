@@ -282,9 +282,17 @@ the card's figure.
   sidechain, no speaker impulse-response loader.
 - The talk gate's thresholds are fixed, not parameters.
 
-Known small faults: moving Freq Shift through exactly 0 Hz switches the
-shifter out, which can tick. The LPC vocoder runs about 5 dB quiet at
-96 kHz (-1 to -2 dB at 44.1/48).
+Known small faults: the LPC vocoder runs about 5 dB quiet at 96 kHz
+(-1 to -2 dB at 44.1/48).
+
+Fixed 5 Dec 2026: moving Freq Shift through exactly 0 Hz used to switch the
+shifter out, which ticked (+21 dB third-difference over steady when parked
+at 0 and moved off again). The Hilbert pair is two allpass chains, so the
+shifter at 0 Hz is not a wire and no delay can match it. Now the shift
+glides onto 0, the shifter fades out over 5 ms still running at 0 Hz, and
+fades in from cleared state as the shift leaves 0. No added latency; at
+rest on 0 the path is bit-identical to before. Tested by
+`testFreqShiftThroughZero`.
 
 ## 9. Verification, as run on Andy's Mac (26 Nov 2026, Xcode 27.2)
 

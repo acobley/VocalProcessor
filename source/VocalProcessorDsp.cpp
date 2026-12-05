@@ -446,6 +446,7 @@ void Dsp::settleFades ()
 	put (mCodecFade, mSmooth[kCodecRate].target () < kCodecRateOff || bitsOn);
 	put (mPostLowFade, mSmooth[kPostLowCut].target () > kCutOffLow);
 	put (mPostHighFade, mSmooth[kPostHighCut].target () < kCutOffHigh);
+	put (mShiftFade, mSmooth[kFreqShift].target () != 0.0);
 	mDriveFade = (mSmooth[kDrive].target () > 0.0 || mSmooth[kBias].target () != 0.0) ? 1.0 : 0.0;
 	mDriveRunning = false;   // so its state is cleared on the first sample
 }
@@ -474,7 +475,11 @@ void Dsp::controlStep ()
 	mLevellerOn = sm (kRatio) > 1.0;
 	mDriveOn = sm (kDrive) > 0.0 || sm (kBias) != 0.0;
 	mModOn = sm (kModDepth) > 0.0;
-	mShiftOn = sm (kFreqShift) != 0.0;
+	// The shift glides to and from 0 Hz as any setting does; only once it
+	// has landed on 0 does the shifter fade out (over 5 ms, running at
+	// 0 Hz), and it fades in as it leaves 0. Switching it out at 0 ticked.
+	mShiftWant = sm (kFreqShift) != 0.0 || mSmooth[kFreqShift].target () != 0.0;
+	mShiftOn = mShiftFade.running (mShiftWant);
 	mVocoderOn = sm (kVocoderAmount) > 0.0;
 	mRateOn = sm (kCodecRate) < kCodecRateOff;
 	mBitsOn = stepped (kBits) < static_cast<int> (kBitsOff);
@@ -1302,6 +1307,13 @@ void Dsp::process (const float* const* in, int inChannels,
 				}
 				if (mShiftOn)
 				{
+					if (mShiftFade.starting (mShiftWant))
+					{
+						for (auto& ch : mCh)
+							ch.hilbert.reset ();
+						mShiftPhase = 0.0;
+					}
+					mShiftFade.advance (mShiftWant, mBlockFadeStep);
 					mShiftPhase += shiftInc;
 					if (mShiftPhase >= kTwoPi)
 						mShiftPhase -= kTwoPi;
@@ -1312,7 +1324,7 @@ void Dsp::process (const float* const* in, int inChannels,
 					{
 						double re, im;
 						mCh[static_cast<std::size_t> (c)].hilbert.process (x[c], re, im);
-						x[c] = re * cs - im * sn;
+						x[c] = mShiftFade.mix (x[c], re * cs - im * sn);
 					}
 				}
 			}

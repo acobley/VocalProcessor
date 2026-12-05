@@ -27,6 +27,7 @@
 #include "VocalProcessorPresets.h"
 
 #include <cmath>
+#include <functional>
 #include <cstdio>
 #include <complex>
 #include <cstring>
@@ -956,6 +957,10 @@ static void testOffEnds ()
 		{ "Codec Rate 8000 -> Off",    kCodecRate,   8000.0,  48000.0, kInputGain, 0.0 },
 		{ "Codec Rate Off -> 8000",    kCodecRate,   48000.0, 8000.0,  kInputGain, 0.0 },
 		{ "Echo Time 200 -> 100",      kEchoTime,    200.0,   100.0,   kEchoLevel, -6.0 },
+		{ "Freq Shift 60 -> 0",        kFreqShift,   60.0,    0.0,     kInputGain, 0.0 },
+		{ "Freq Shift 0 -> 60",        kFreqShift,   0.0,     60.0,    kInputGain, 0.0 },
+		{ "Freq Shift 3 -> 0",         kFreqShift,   3.0,     0.0,     kInputGain, 0.0 },
+		{ "Freq Shift 0 -> -3",        kFreqShift,   0.0,     -3.0,    kInputGain, 0.0 },
 	};
 	for (const Move& m : moves)
 	{
@@ -985,6 +990,77 @@ static void testOffEnds ()
 		const double db = 20.0 * std::log10 (thirdDiffPeak (render (m.from, m.to, true), at, at + static_cast<int> (0.3 * fs)) / ref);
 		std::printf ("   %-26s %+5.1f dB over steady\n", m.name, db);
 		CHECK (db < 3.0, "%s clicks %+.1f dB", m.name, db);
+	}
+}
+
+/** Freq Shift automated through 0 Hz, as a host sends a knob turn: one
+    value a block, landing on exactly 0 on the way. 0 Hz used to switch
+    the shifter out, and its Hilbert pair is allpass chains, not a wire:
+    a step at every arrival at 0 and every departure. */
+static void testFreqShiftThroughZero ()
+{
+	std::printf ("-- Freq Shift swept through 0 Hz\n");
+	const double fs = 48000.0;
+	const Stereo in = buzz (fs, 3.0);
+	const int block = 256;
+	const auto render = [&] (const std::function<double (int)>& hz) {
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		setPlain (dsp, kFreqShift, hz (0));
+		dsp.snapToTargets ();
+		dsp.reset ();
+		Stereo out;
+		out.l.assign (in.l.size (), 0.0f);
+		out.r.assign (in.r.size (), 0.0f);
+		for (int pos = 0; pos < in.frames (); pos += block)
+		{
+			setPlain (dsp, kFreqShift, hz (pos));
+			const int n = std::min (block, in.frames () - pos);
+			const float* ip[2] = { in.l.data () + pos, in.r.data () + pos };
+			float* op[2] = { out.l.data () + pos, out.r.data () + pos };
+			dsp.process (ip, 2, op, 2, n);
+		}
+		return out;
+	};
+	const int from = static_cast<int> (0.5 * fs);
+	double ref = 0.0;
+	for (double hz : { -20.0, -1.0, 0.0, 1.0, 20.0 })
+		ref = std::max (ref, thirdDiffPeak (render ([=] (int) { return hz; }), from, in.frames ()));
+
+	const int start = static_cast<int> (1.0 * fs) / block * block;
+	struct Sweep { const char* name; std::function<double (int)> hz; };
+	const Sweep sweeps[] = {
+		// +20 to -20 Hz in 1 Hz steps, one a block: 0 for one block.
+		{ "+20 -> -20, 1 Hz a block", [=] (int pos) {
+			return std::max (-20.0, 20.0 - std::max (0, pos - start) / block); } },
+		// Down to 0, a quarter second there, then back up.
+		{ "+20 -> 0 -> +20", [=] (int pos) {
+			const int k = std::max (0, pos - start) / block;
+			return k < 20 ? 20.0 - k : (k < 67 ? 0.0 : std::min (20.0, double (k - 67))); } },
+		// Wobbling across 0 a few times.
+		{ "+-2 Hz across 0", [=] (int pos) {
+			const int k = std::max (0, pos - start) / block;
+			const double t[] = { 2.0, 1.0, 0.0, -1.0, -2.0, -1.0, 0.0, 1.0 };
+			return t[k % 8]; } },
+	};
+	for (const Sweep& w : sweeps)
+	{
+		const Stereo out = render (w.hz);
+		CHECK (allFinite (out), "%s: non-finite output", w.name);
+		const double db = 20.0 * std::log10 (thirdDiffPeak (out, start, in.frames ()) / ref);
+		std::printf ("   %-26s %+5.1f dB over steady\n", w.name, db);
+		CHECK (db < 3.0, "Freq Shift %s clicks %+.1f dB", w.name, db);
+	}
+
+	// Parked at 0 Hz, the shifter is out again: the path is a wire.
+	{
+		const Stereo out = render ([=] (int pos) { return pos < start ? 20.0 : 0.0; });
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		dsp.snapToTargets ();
+		dsp.reset ();
+		const Stereo dry = run (dsp, in, block);
+		CHECK (identical (out, dry, static_cast<int> (2.0 * fs)), "Freq Shift back at 0 Hz is not bit-identical to Off");
 	}
 }
 
@@ -1111,6 +1187,7 @@ int main ()
 	testDropoutFill ();
 	testDriveAliasing ();
 	testOffEnds ();
+	testFreqShiftThroughZero ();
 	testPresetCrossfade ();
 	testPresets ();
 	testLayout ();

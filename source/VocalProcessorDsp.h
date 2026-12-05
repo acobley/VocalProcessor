@@ -195,6 +195,10 @@ private:
 
 	// 5 ms fades for the blocks whose "Off" is the end of a glide.
 	BlockFade mLowCutFade, mHighCutFade, mCodecFade, mPostLowFade, mPostHighFade;
+	// The frequency shifter's 0 Hz is not a wire either: its Hilbert pair
+	// is two allpass chains, so even unshifted it is a phase-smeared copy.
+	BlockFade mShiftFade;
+	bool mShiftWant = false;
 	bool mCodecAaRun = false;    // the anti-alias filters stay in while the codec fades out
 	bool mLowCutWant = false, mHighCutWant = false, mCodecWant = false;
 	bool mPostLowWant = false, mPostHighWant = false;
