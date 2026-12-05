@@ -80,15 +80,21 @@ static Stereo noiseSignal (double fs, double seconds, double peak = 0.25)
 /** A synthetic talker: a 120 Hz glottal pulse train with vibrato, three
     formants that change vowel each syllable, an 's' every third syllable,
     then a second of silence so the talk gate closes. Peak -12 dBFS. */
-static Stereo voiceSignal (double fs, double voiceSeconds = 2.4, double silence = 1.0)
+static Stereo voiceSignal (double fs, double voiceSeconds = 2.4, double silence = 1.0, bool voiceBandHiss = false)
 {
 	const int nv = static_cast<int> (fs * voiceSeconds);
 	const int n = nv + static_cast<int> (fs * silence);
 	std::vector<double> v (static_cast<std::size_t> (n), 0.0);
 
 	const double formants[3][3] = { { 730, 1090, 2440 }, { 270, 2290, 3010 }, { 300, 870, 2240 } };
-	Biquad f[3], hiss;
+	// The 's' is all the noise above 4 kHz, so its share of the level
+	// grows with the host rate: at 96 kHz most of it is above 20 kHz.
+	// The presets' levels were matched on it at 44.1 kHz. With
+	// voiceBandHiss it is 4 to 9 kHz at every rate, as a voice's is.
+	Biquad f[3], hiss, hissTop[2];
 	hiss.setHighPass (fs, 4000.0, 0.7);
+	hissTop[0].setLowPass (fs, 9000.0, 0.5412);
+	hissTop[1].setLowPass (fs, 9000.0, 1.3066);
 	OnePoleLowPass glottal;
 	glottal.setCutoff (fs, 800.0);
 	Random rng (5);
@@ -120,7 +126,10 @@ static Stereo voiceSignal (double fs, double voiceSeconds = 2.4, double silence 
 		const double g = glottal.process (pulse * 20.0);
 		double y = (f[0].process (g) * 1.0 + f[1].process (g) * 0.5 + f[2].process (g) * 0.25) * env;
 		if (s % 3 == 2 && k < static_cast<int> (0.06 * fs))
-			y += 0.3 * hiss.process (rng.bipolar ());
+		{
+			const double h = hiss.process (rng.bipolar ());
+			y += 0.3 * (voiceBandHiss ? hissTop[1].process (hissTop[0].process (h)) : h);
+		}
 		v[static_cast<std::size_t> (i)] = y;
 	}
 	double peak = 0.0;
@@ -469,15 +478,20 @@ static void testLpc ()
 	CHECK (near (a2b[1], a[1], 1e-12) && near (a2b[2], a[2], 1e-12), "step-up disagrees with Levinson");
 
 	// The vocoder on the synthetic voice: voiced frames, the right pitch,
-	// and a level near the input's.
-	for (double fs : { 44100.0, 48000.0, 96000.0 })
+	// and a level near the input's at every host rate. Its 's' is kept to
+	// 4-9 kHz: with full-band noise the test read the vocoder 5 dB quiet
+	// at 96 kHz (10 dB at 192), only because the noise above 20 kHz grew
+	// with the rate. The vocoder itself is band-limited at about 4.6 kHz,
+	// as a speech codec is, whatever the host rate.
+	double lowest = 0.0, highest = -300.0;
+	for (double fs : { 44100.0, 48000.0, 88200.0, 96000.0, 192000.0 })
 	{
 		SpeechVocoder v;
 		v.setSampleRate (fs);
 		v.setSettings (kVocoderLpc, 20.0, 10, 100.0);
 		VoicedDetector det;
 		det.setSampleRate (fs);
-		const Stereo in = voiceSignal (fs, 1.2, 0.0);
+		const Stereo in = voiceSignal (fs, 1.2, 0.0, true);
 		std::vector<float> o (in.l.size ());
 		int voicedFrames = 0, frames = 0, goodPitch = 0;
 		bool lastVoiced = false;
@@ -512,8 +526,11 @@ static void testLpc ()
 		CHECK (allFinite (so), "LPC output not finite at %.0f", fs);
 		CHECK (voicedFrames > frames / 3, "too few voiced frames at %.0f", fs);
 		CHECK (goodPitch > voicedFrames * 3 / 4, "pitch wrong at %.0f", fs);
-		CHECK (std::fabs (gain) < 6.0, "LPC level off by %.1f dB at %.0f", gain, fs);
+		CHECK (std::fabs (gain) < 2.0, "LPC level off by %.1f dB at %.0f", gain, fs);
+		lowest = std::min (lowest, gain);
+		highest = std::max (highest, gain);
 	}
+	CHECK (highest - lowest < 1.5, "LPC level varies %.1f dB across host rates", highest - lowest);
 
 	// Robot mode makes sound at about the voice's level.
 	{

@@ -282,8 +282,14 @@ the card's figure.
   sidechain, no speaker impulse-response loader.
 - The talk gate's thresholds are fixed, not parameters.
 
-Known small faults: the LPC vocoder runs about 5 dB quiet at 96 kHz
-(-1 to -2 dB at 44.1/48).
+Cleared 5 Dec 2026: "the LPC vocoder runs about 5 dB quiet at 96 kHz" was
+the test signal, not the vocoder. The synthetic voice's 's' was all the
+noise above 4 kHz, so at 96 kHz most of its energy sat above 20 kHz, where
+no speech codec (and no voice) has any. The vocoder works at about 11 kHz
+at every host rate and so is band-limited at about 4.6 kHz everywhere;
+with the 's' kept to 4-9 kHz it reads -0.2 to -0.7 dB at 44.1 to 96 kHz
+and -1.5 dB at 192 kHz, and `testLpc` now checks all five rates within
+1.5 dB of each other. No DSP change.
 
 Fixed 5 Dec 2026: moving Freq Shift through exactly 0 Hz used to switch the
 shifter out, which ticked (+21 dB third-difference over steady when parked
