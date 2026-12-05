@@ -453,6 +453,15 @@ target_link_libraries(${PLUGIN_NAME}
 file(GLOB plugin_resources "${CMAKE_CURRENT_SOURCE_DIR}/resource/*.png")
 smtg_target_add_plugin_resources(${PLUGIN_NAME} RESOURCES ${plugin_resources})
 
+# The bundled speaker IRs go inside the .vst3 itself, at
+# Contents/Resources/Speaker IRs, on both systems. Every way the plug-in
+# ships copies the whole bundle (the Mac .pkg, which also embeds it in the
+# .component; the Windows installer; the Windows zip artifact), so the IRs
+# travel with it and the editor's LOAD dialog opens there (irFolder() in
+# VocalProcessorEditor.cpp).
+file(GLOB speaker_irs "${CMAKE_CURRENT_SOURCE_DIR}/resource/speaker-irs/*.wav")
+smtg_target_add_plugin_resources(${PLUGIN_NAME} RESOURCES ${speaker_irs} OUTPUT_SUBDIRECTORY "Speaker IRs")
+
 if(SMTG_MAC)
     smtg_target_set_bundle(${PLUGIN_NAME}
         BUNDLE_IDENTIFIER "${PLUGIN_BUNDLE_ID}"

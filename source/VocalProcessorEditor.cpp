@@ -15,6 +15,13 @@
 #include <cstdlib>
 #include <cstdio>
 #include <string>
+#include <sys/stat.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 using namespace Steinberg;
 using namespace Steinberg::Vst;
@@ -34,6 +41,68 @@ CRect toCRect (const Layout::Rect& r)
 {
 	return CRect (r.left, r.top, r.right, r.bottom);
 }
+
+bool isFolder (const std::string& path)
+{
+#if defined(_WIN32)
+	int n = MultiByteToWideChar (CP_UTF8, 0, path.c_str (), -1, nullptr, 0);
+	std::wstring w (n > 0 ? n : 1, L'\0');
+	MultiByteToWideChar (CP_UTF8, 0, path.c_str (), -1, &w[0], n);
+	DWORD a = GetFileAttributesW (w.c_str ());
+	return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
+	struct stat st;
+	return stat (path.c_str (), &st) == 0 && S_ISDIR (st.st_mode);
+#endif
+}
+
+/** The bundled IRs: <bundle>.vst3/Contents/Resources/Speaker IRs, found from
+    this module's own file - .../Contents/MacOS/VocalProcessor on a Mac
+    (inside the .component's embedded plugin.vst3 for the AU), and
+    ...\Contents\x86_64-win\VocalProcessor.vst3 on Windows. Empty if it
+    isn't there. */
+std::string irFolder ()
+{
+	std::string module;
+#if defined(_WIN32)
+	HMODULE handle = nullptr;
+	if (GetModuleHandleExW (GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+	                        reinterpret_cast<LPCWSTR> (&irFolder), &handle))
+	{
+		wchar_t buffer[32768];
+		DWORD length = GetModuleFileNameW (handle, buffer, 32768);
+		if (length > 0 && length < 32768)
+		{
+			int n = WideCharToMultiByte (CP_UTF8, 0, buffer, static_cast<int> (length), nullptr, 0, nullptr, nullptr);
+			module.resize (n > 0 ? n : 0);
+			if (n > 0)
+				WideCharToMultiByte (CP_UTF8, 0, buffer, static_cast<int> (length), &module[0], n, nullptr, nullptr);
+		}
+	}
+	const char separators[] = "\\/";
+	const char* sep = "\\";
+#else
+	Dl_info info;
+	if (dladdr (reinterpret_cast<const void*> (&irFolder), &info) && info.dli_fname)
+		module = info.dli_fname;
+	const char separators[] = "/";
+	const char* sep = "/";
+#endif
+	// Up two: the file, then MacOS / x86_64-win. That leaves .../Contents.
+	for (int i = 0; i < 2 && ! module.empty (); ++i)
+	{
+		auto cut = module.find_last_of (separators);
+		module = cut == std::string::npos ? std::string () : module.substr (0, cut);
+	}
+	if (module.empty ())
+		return {};
+	std::string folder = module + sep + "Resources" + sep + "Speaker IRs";
+	return isFolder (folder) ? folder : std::string ();
+}
+
+/** Where the LOAD dialog opens: the folder the last IR came from, while the
+    host runs, else the bundled IRs. */
+std::string gLastIrFolder;
 
 } // namespace
 
@@ -274,11 +343,9 @@ void Editor::chooseIr ()
 	selector->addFileExtension (CFileExtension ("WAV", "wav"));
 	selector->addFileExtension (CFileExtension ("AIFF", "aif"));
 	selector->addFileExtension (CFileExtension ("AIFF", "aiff"));
-#if defined(__APPLE__)
-	// Where the bundled IRs are installed, if they are.
-	if (const char* home = std::getenv ("HOME"))
-		selector->setInitialDirectory ((std::string (home) + "/Library/Audio/Impulse Responses/VocalProcessor").c_str ());
-#endif
+	std::string folder = ! gLastIrFolder.empty () && isFolder (gLastIrFolder) ? gLastIrFolder : irFolder ();
+	if (! folder.empty ())
+		selector->setInitialDirectory (folder.c_str ());
 	// The dialog may outlive this editor (the host can close it while the
 	// dialog is up), so the callback holds the controller, not the editor;
 	// the editor's timer picks the change up from irRevision().
@@ -289,7 +356,11 @@ void Editor::chooseIr ()
 		{
 			IrSource ir;
 			std::string error;
-			if (readIrFile (s->getSelectedFile (0), ir, error))
+			const std::string path = s->getSelectedFile (0);
+			auto cut = path.find_last_of ("/\\");
+			if (cut != std::string::npos)
+				gLastIrFolder = path.substr (0, cut);
+			if (readIrFile (path, ir, error))
 				controller->loadIr (ir);
 			else
 				controller->setIrError ("CANNOT LOAD: " + error);

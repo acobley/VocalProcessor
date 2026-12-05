@@ -177,8 +177,13 @@ Choices the design left open, and what was chosen:
   Kernels are built off the audio thread and handed over by pointer; one
   is freed only after the audio thread acknowledges a newer one. Model
   <-> IR, and swapping IRs while heard, fade through the model over 5 ms
-  each way. Two modelled IRs ship in `resource/speaker-irs/` (made by
-  `tools/make-speaker-irs.cpp`). The response screen shows the IR's
+  each way. Two modelled IRs live in `resource/speaker-irs/` (made by
+  `tools/make-speaker-irs.cpp`). The build copies them into the .vst3 at
+  `Contents/Resources/Speaker IRs`, so the Mac .pkg (and the AU, which
+  embeds the .vst3), the Windows installer and the Windows zip all carry
+  them with no installer changes. LOAD opens that folder, found from the
+  plug-in binary's own path (`irFolder()` in the editor), or the folder of
+  the last IR loaded while the host runs. The response screen shows the IR's
   response when Type is IR; Size, Box and Modes are dimmed while an IR
   plays. Tested by `testSpeakerIr`.
 - **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
