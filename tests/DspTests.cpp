@@ -1686,6 +1686,64 @@ static void testLayout ()
 }
 
 //------------------------------------------------------------------------
+/** Silence after signal, WITHOUT the processor's flush-to-zero guard (the
+    tests never set it): every recursive path must flush itself (clean ()
+    and bounded () in DspBlocks.h), so no output sample is ever subnormal
+    and the silent tail costs no more than the signal did. Every preset,
+    and a patch with every tail and loop on at once. */
+static void testSilenceAfterSignal ()
+{
+	std::printf ("-- silence after signal (no FTZ)\n");
+	const double fs = 44100.0;
+	const Stereo in = voiceSignal (fs, 1.0, 20.0);
+	const int last = static_cast<int> (20.0 * fs);
+	IrSource horn;
+	std::string err;
+	CHECK (readIrFile (bundledIr ("PA Horn"), horn, err), "PA Horn: %s", err.c_str ());
+	IrKernel kernel;
+	kernel.build (horn, fs);
+	for (int p = -1; p < factoryPresetCount (); ++p)
+	{
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		if (p >= 0)
+			loadPreset (dsp, p);
+		else
+		{
+			const PresetValue tails[] = {
+				{ kLowCut, 300 }, { kHighCut, 3000 }, { kEchoTime, 300 }, { kEchoLevel, 0 }, { kEchoFeedback, 50 },
+				{ kRoom, 100 }, { kHowl, 100 }, { kSpeakerAmount, 100 }, { kSpeakerType, kSpeakerIr },
+				{ kHornLength, 100 }, { kHornFeedback, 90 }, { kVocoderAmount, 100 } };
+			for (const auto& pv : tails)
+				setPlain (dsp, pv.id, pv.plain);
+			dsp.setIr (&kernel);
+		}
+		dsp.reset ();
+		const Stereo out = run (dsp, in, 512);
+		int subnormal = 0;
+		double tail = 0.0;
+		for (std::size_t i = 0; i < out.l.size (); ++i)
+		{
+			for (float v : { out.l[i], out.r[i] })
+			{
+				subnormal += std::fpclassify (v) == FP_SUBNORMAL;
+				if (static_cast<int> (i) >= last)
+					tail = std::max (tail, static_cast<double> (std::fabs (v)));
+			}
+		}
+		const char* name = p < 0 ? "every tail and loop" : factoryPresetName (p);
+		CHECK (subnormal == 0, "%s: %d subnormal output samples", name, subnormal);
+		if (p < 0)
+		{
+			// No noise source is on here, so after 20 s it is silence.
+			std::printf ("   every tail and loop: loudest sample in the last second %.1f dBFS\n",
+			             20.0 * std::log10 (tail + 1e-300));
+			CHECK (tail < 1e-15, "every tail and loop: still %.3g after 20 s of silence", tail);
+		}
+	}
+}
+
+//------------------------------------------------------------------------
 static bool allDrawable (const std::string& s)
 {
 	for (uint32_t c : Lettering::codePoints (s))
@@ -1816,6 +1874,7 @@ int main ()
 	testPresets ();
 	testLayout ();
 	testAboutBox ();
+	testSilenceAfterSignal ();
 	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }
