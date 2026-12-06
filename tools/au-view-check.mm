@@ -65,6 +65,12 @@ int main (int argc, const char** argv)
 			[window setContentView:view];
 			[window orderFront:nil];
 			[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.6]];
+			if (pass == 0 && argc > 2)
+			{
+				AUPreset chosen = { atoi (argv[2]), CFSTR ("") };
+				AudioUnitSetProperty (au, kAudioUnitProperty_PresentPreset, kAudioUnitScope_Global, 0, &chosen, sizeof chosen);
+				[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.8]];
+			}
 			if (pass == 0 && argc > 1)
 			{
 				NSBitmapImageRep* rep = [view bitmapImageRepForCachingDisplayInRect:[view bounds]];
