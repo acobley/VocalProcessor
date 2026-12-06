@@ -123,7 +123,12 @@ Choices the design left open, and what was chosen:
   110 ns/sample more CPU. Because of the delay the block fades in and out
   over 5 ms instead of cutting (a cut steps ~2.7x the signal's own slope).
 - **Modulator**: AM gain is `1 - depth(1 - c)/2`, ring is
-  `(1 - depth) + depth c`, morphed by AM-Ring. The frequency shifter is a
+  `(1 - depth) + depth c`, morphed by AM-Ring. Carrier Shape blends the sine
+  towards `tanh(20 sin)/tanh(20)`, which since 6 Dec 2026 is summed from its
+  own odd harmonics (exact Fourier series, 69 terms to -110 dB). Harmonics are
+  at full weight below 0.40 fs and faded out by 0.45 fs. Evaluating the curve
+  per sample had aliased at -22 dB with a 3 kHz carrier; the result is now
+  below -170 dB (`testCarrierAliasing`). The frequency shifter is a
   Niemitalo 90-degree allpass pair.
 - **Codec**: order is vocoder, anti-alias filter, sample and hold,
   companding and quantising, reconstruction filter. Anti-alias moves both

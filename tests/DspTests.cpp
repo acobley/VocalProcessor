@@ -1686,6 +1686,56 @@ static void testLayout ()
 }
 
 //------------------------------------------------------------------------
+/** The modulator's carrier with Carrier Shape up: its square is summed
+    from harmonics below Nyquist, so ring-modulating a tone leaves nothing
+    but k fc +/- fm. Before (tanh of the sine, per sample) the worst alias
+    was -22 dB with a 3 kHz carrier. */
+static void testCarrierAliasing ()
+{
+	std::printf ("-- ring modulator carrier aliasing\n");
+	const int N = 32768;
+	for (double fs : { 44100.0, 48000.0 })
+		for (double shape : { 0.0, 100.0 })
+			for (int cbin : { 1101, 2229 })   // ~1.5 and ~3 kHz
+			{
+				const double fc = cbin * fs / N, fm = 147 * fs / N;
+				Dsp dsp;
+				dsp.setSampleRate (fs);
+				setPlain (dsp, kCarrierFreq, fc);
+				setPlain (dsp, kModDepth, 100);
+				setPlain (dsp, kAmRing, 100);
+				setPlain (dsp, kCarrierShape, shape);
+				dsp.snapToTargets ();
+				Stereo in;
+				in.l.resize (static_cast<std::size_t> (2 * N));
+				for (int i = 0; i < 2 * N; ++i)
+					in.l[static_cast<std::size_t> (i)] = static_cast<float> (0.5 * std::sin (kTwoPi * fm * i / fs));
+				in.r = in.l;
+				const Stereo out = run (dsp, in);
+				std::vector<std::complex<double>> X (static_cast<std::size_t> (N));
+				for (int i = 0; i < N; ++i)
+					X[static_cast<std::size_t> (i)] = out.l[static_cast<std::size_t> (N + i)] * (0.5 - 0.5 * std::cos (kTwoPi * i / N));
+				fftInPlace (X);
+				const double tol = 5.0 * fs / N;
+				double wanted = 0.0, alias = 0.0;
+				for (int k = 8; k < N / 2; ++k)
+				{
+					const double f = k * fs / N, m = std::abs (X[static_cast<std::size_t> (k)]);
+					bool expected = false;
+					for (int h = 1; h * fc < fs && ! expected; h += 2)
+						expected = std::fabs (f - std::fabs (h * fc - fm)) < tol || std::fabs (f - (h * fc + fm)) < tol;
+					if (expected)
+						wanted = std::max (wanted, m);
+					else if (f < 16000.0)
+						alias = std::max (alias, m);
+				}
+				const double db = 20.0 * std::log10 (alias / std::max (1e-30, wanted) + 1e-30);
+				std::printf ("   %5.0f Hz carrier at %5.0f, shape %3.0f %%: worst alias below 16 kHz %6.1f dB\n", fc, fs, shape, db);
+				CHECK (db < -90.0, "ring carrier %.0f Hz, shape %.0f %%, aliases %.1f dB", fc, shape, db);
+			}
+}
+
+//------------------------------------------------------------------------
 /** Silence after signal, WITHOUT the processor's flush-to-zero guard (the
     tests never set it): every recursive path must flush itself (clean ()
     and bounded () in DspBlocks.h), so no output sample is ever subnormal
@@ -1875,6 +1925,7 @@ int main ()
 	testLayout ();
 	testAboutBox ();
 	testSilenceAfterSignal ();
+	testCarrierAliasing ();
 	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }
