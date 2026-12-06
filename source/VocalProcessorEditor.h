@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include "AboutInfo.h"
 #include "VocalProcessorParams.h"
 #include "public.sdk/source/vst/vstguieditor.h"
 #include "vstgui/vstgui.h"
@@ -32,6 +33,8 @@ namespace Panel {
 class Scope;
 class PresetDisplay;
 class IrPanel;
+class LogoButton;
+class AboutBox;
 }
 
 //------------------------------------------------------------------------
@@ -51,11 +54,30 @@ public:
 	    this, and so can a tool that renders the panel to a picture. */
 	void buildViews (VSTGUI::CFrame* target);
 
+	/** The About box: opened by clicking the wordmark, closed by any click
+	    or Escape. What it says is AboutInfo.h. */
+	void openAbout ();
+	void closeAbout ();
+	bool isAboutOpen () const;
+	About::Info aboutInfo () const;
+
 private:
 	void refresh ();
 	void updateResponse ();
 	void chooseIr ();
 	void updateIrPanel ();
+	void refreshAbout ();
+
+	Panel::LogoButton* mLogo = nullptr;
+	Panel::AboutBox* mAbout = nullptr;
+	/** The controller's audioGeneration () when the box's rows were built. */
+	int mAboutGeneration = -1;
+	struct EscapeHook : VSTGUI::IKeyboardHook
+	{
+		Editor* editor = nullptr;
+		void onKeyboardEvent (VSTGUI::KeyboardEvent& event, VSTGUI::CFrame* frame) override;
+	};
+	EscapeHook mEscapeHook;
 
 	Controller* mController;
 	std::vector<VSTGUI::CControl*> mControls;

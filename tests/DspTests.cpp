@@ -19,6 +19,7 @@
 //     and printed - a level that clips masks every other fault.
 //------------------------------------------------------------------------
 
+#include "AboutInfo.h"
 #include "DenormalGuard.h"
 #include "SpeakerIr.h"
 #include "SpeechVocoder.h"
@@ -1685,6 +1686,225 @@ static void testLayout ()
 }
 
 //------------------------------------------------------------------------
+/** The modulator's carrier with Carrier Shape up: its square is summed
+    from harmonics below Nyquist, so ring-modulating a tone leaves nothing
+    but k fc +/- fm. Before (tanh of the sine, per sample) the worst alias
+    was -22 dB with a 3 kHz carrier. */
+static void testCarrierAliasing ()
+{
+	std::printf ("-- ring modulator carrier aliasing\n");
+	const int N = 32768;
+	for (double fs : { 44100.0, 48000.0 })
+		for (double shape : { 0.0, 100.0 })
+			for (int cbin : { 1101, 2229 })   // ~1.5 and ~3 kHz
+			{
+				const double fc = cbin * fs / N, fm = 147 * fs / N;
+				Dsp dsp;
+				dsp.setSampleRate (fs);
+				setPlain (dsp, kCarrierFreq, fc);
+				setPlain (dsp, kModDepth, 100);
+				setPlain (dsp, kAmRing, 100);
+				setPlain (dsp, kCarrierShape, shape);
+				dsp.snapToTargets ();
+				Stereo in;
+				in.l.resize (static_cast<std::size_t> (2 * N));
+				for (int i = 0; i < 2 * N; ++i)
+					in.l[static_cast<std::size_t> (i)] = static_cast<float> (0.5 * std::sin (kTwoPi * fm * i / fs));
+				in.r = in.l;
+				const Stereo out = run (dsp, in);
+				std::vector<std::complex<double>> X (static_cast<std::size_t> (N));
+				for (int i = 0; i < N; ++i)
+					X[static_cast<std::size_t> (i)] = out.l[static_cast<std::size_t> (N + i)] * (0.5 - 0.5 * std::cos (kTwoPi * i / N));
+				fftInPlace (X);
+				const double tol = 5.0 * fs / N;
+				double wanted = 0.0, alias = 0.0;
+				for (int k = 8; k < N / 2; ++k)
+				{
+					const double f = k * fs / N, m = std::abs (X[static_cast<std::size_t> (k)]);
+					bool expected = false;
+					for (int h = 1; h * fc < fs && ! expected; h += 2)
+						expected = std::fabs (f - std::fabs (h * fc - fm)) < tol || std::fabs (f - (h * fc + fm)) < tol;
+					if (expected)
+						wanted = std::max (wanted, m);
+					else if (f < 16000.0)
+						alias = std::max (alias, m);
+				}
+				const double db = 20.0 * std::log10 (alias / std::max (1e-30, wanted) + 1e-30);
+				std::printf ("   %5.0f Hz carrier at %5.0f, shape %3.0f %%: worst alias below 16 kHz %6.1f dB\n", fc, fs, shape, db);
+				CHECK (db < -90.0, "ring carrier %.0f Hz, shape %.0f %%, aliases %.1f dB", fc, shape, db);
+			}
+}
+
+//------------------------------------------------------------------------
+/** Silence after signal, WITHOUT the processor's flush-to-zero guard (the
+    tests never set it): every recursive path must flush itself (clean ()
+    and bounded () in DspBlocks.h), so no output sample is ever subnormal
+    and the silent tail costs no more than the signal did. Every preset,
+    and a patch with every tail and loop on at once. */
+static void testSilenceAfterSignal ()
+{
+	std::printf ("-- silence after signal (no FTZ)\n");
+	const double fs = 44100.0;
+	const Stereo in = voiceSignal (fs, 1.0, 20.0);
+	const int last = static_cast<int> (20.0 * fs);
+	IrSource horn;
+	std::string err;
+	CHECK (readIrFile (bundledIr ("PA Horn"), horn, err), "PA Horn: %s", err.c_str ());
+	IrKernel kernel;
+	kernel.build (horn, fs);
+	for (int p = -1; p < factoryPresetCount (); ++p)
+	{
+		Dsp dsp;
+		dsp.setSampleRate (fs);
+		if (p >= 0)
+			loadPreset (dsp, p);
+		else
+		{
+			const PresetValue tails[] = {
+				{ kLowCut, 300 }, { kHighCut, 3000 }, { kEchoTime, 300 }, { kEchoLevel, 0 }, { kEchoFeedback, 50 },
+				{ kRoom, 100 }, { kHowl, 100 }, { kSpeakerAmount, 100 }, { kSpeakerType, kSpeakerIr },
+				{ kHornLength, 100 }, { kHornFeedback, 90 }, { kVocoderAmount, 100 } };
+			for (const auto& pv : tails)
+				setPlain (dsp, pv.id, pv.plain);
+			dsp.setIr (&kernel);
+		}
+		dsp.reset ();
+		const Stereo out = run (dsp, in, 512);
+		int subnormal = 0;
+		double tail = 0.0;
+		for (std::size_t i = 0; i < out.l.size (); ++i)
+		{
+			for (float v : { out.l[i], out.r[i] })
+			{
+				subnormal += std::fpclassify (v) == FP_SUBNORMAL;
+				if (static_cast<int> (i) >= last)
+					tail = std::max (tail, static_cast<double> (std::fabs (v)));
+			}
+		}
+		const char* name = p < 0 ? "every tail and loop" : factoryPresetName (p);
+		CHECK (subnormal == 0, "%s: %d subnormal output samples", name, subnormal);
+		if (p < 0)
+		{
+			// No noise source is on here, so after 20 s it is silence.
+			std::printf ("   every tail and loop: loudest sample in the last second %.1f dBFS\n",
+			             20.0 * std::log10 (tail + 1e-300));
+			CHECK (tail < 1e-15, "every tail and loop: still %.3g after 20 s of silence", tail);
+		}
+	}
+}
+
+//------------------------------------------------------------------------
+static bool allDrawable (const std::string& s)
+{
+	for (uint32_t c : Lettering::codePoints (s))
+		if (c != ' ' && Lettering::glyphFor (c) == nullptr)
+			return false;
+	return true;
+}
+
+/** The About box (AboutInfo.h, WornVinyl's): its button covers the
+    wordmark and nothing else, and every row fits the box at its worst. */
+static void testAboutBox ()
+{
+	using namespace Layout;
+	using namespace About;
+	std::printf ("-- the About box\n");
+
+	// The wordmark's button: round VOCAL PROCESSOR, clear of the divider
+	// (22 px past the wordmark), the header rule and every control.
+	const Rect wm = wordmarkRect ();
+	const double wmRight = kWordmarkLeft + Lettering::width ("VOCAL", kTextWordmark) + kWordmarkGap
+	                       + Lettering::width ("PROCESSOR", kTextWordmark);
+	const double wmCentre = kHeaderHeight / 2.0;
+	CHECK (wm.left <= kWordmarkLeft && wm.right >= wmRight && wm.top <= wmCentre - kTextWordmark.height () / 2.0
+	       && wm.bottom >= wmCentre + kTextWordmark.height () / 2.0, "the wordmark's button covers VOCAL PROCESSOR");
+	CHECK (wm.right < wmRight + 22.0 && wm.bottom <= kHeaderHeight - 2 && wm.right < presetRect ().left - 60,
+	       "the wordmark's button stays left of the divider and above the rule");
+	for (const Control& c : kControls)
+	{
+		const Rect r = controlRect (c);
+		CHECK (r.right <= wm.left || r.left >= wm.right || r.bottom <= wm.top || r.top >= wm.bottom,
+		       "%s under the wordmark's button", c.label);
+	}
+
+	const std::string dev = "/Users/andy/DXi-DEv/VocalProcessor/build/VST3/Release/VocalProcessor.vst3";
+	CHECK (bundlePath (dev + "/Contents/MacOS/VocalProcessor") == dev, "the VST3 bundle is found from its binary");
+	CHECK (bundlePath ("/Library/Audio/Plug-Ins/Components/VocalProcessor.component/Contents/Resources/"
+	                   "plugin.vst3/Contents/MacOS/VocalProcessor")
+	           == "/Library/Audio/Plug-Ins/Components/VocalProcessor.component",
+	       "under the AU wrapper the .component is what is named");
+	const std::string win = "C:\\Program Files\\Common Files\\VST3\\VocalProcessor.vst3";
+	CHECK (bundlePath (win + "\\Contents\\x86_64-win\\VocalProcessor.vst3") == win,
+	       "on Windows the .vst3 folder is named, not the DLL inside it");
+	CHECK (rateText (44100) == "44.1 kHz" && rateText (48000) == "48 kHz", "sample rates written as kHz");
+
+	auto joined = [] (const std::vector<std::string>& v) { std::string j; for (auto& l : v) j += l; return j; };
+	const auto wrapped = wrapPath (dev, kAboutValueW, 3);
+	CHECK (joined (wrapped) == dev, "a wrapped path reads back whole");
+	for (size_t i = 0; i + 1 < wrapped.size (); ++i)
+		CHECK (wrapped[i].back () == '/', "a path line breaks after a '/'");
+	std::string deep = "/Volumes/Projects";
+	for (int i = 0; i < 20; ++i)
+		deep += "/a-very-long-folder-name-" + std::to_string (i);
+	deep += "/VocalProcessor.vst3";
+	const auto cut = wrapPath (deep, kAboutValueW, kAboutPathLines);
+	CHECK (static_cast<int> (cut.size ()) == kAboutPathLines && cut.front ().rfind ("...", 0) == 0,
+	       "a very long path is cut to its lines, from the start");
+
+	// Worst case: every row as long as it can reasonably get.
+	Info info;
+	info.version = "22.22.222.2222";
+	info.commit = "abcdef0"; info.branch = "feature/a-rather-long-branch"; info.dirty = true;
+	info.audio = { true, 192000.0, 8192, 64, 2, 2 };
+	info.hostName = "Steinberg Cubase Pro 14.0.30";
+	info.processName = "Cubase 14";
+	info.binaryPath = deep + "/Contents/MacOS/VocalProcessor";
+	const auto rs = rows (info);
+	CHECK (rs.size () == 8, "the About box has its eight rows (%zu)", rs.size ());
+	const double labelRoom = kAboutValueX - kAboutLabelX - 10.0;
+	double widest = 0.0;
+	for (const auto& r : rs)
+	{
+		CHECK (Lettering::width (r.label, kTextAboutLabel) <= labelRoom, "About label fits: %s", r.label.c_str ());
+		CHECK (allDrawable (r.label), "About label drawable: %s", r.label.c_str ());
+		for (const auto& l : r.lines)
+		{
+			widest = std::max (widest, textWidth (l));
+			CHECK (textWidth (l) <= kAboutValueW, "About value fits: %s", l.c_str ());
+		}
+	}
+	const double lastY = rowCentreY (rs, rs.size () - 1)
+	                     + kAboutLineGap * static_cast<double> (rs.back ().lines.size () - 1);
+	CHECK (lastY + 10.0 < kAboutFooterY - 16.0, "the About rows clear the footer (%.0f, rule at %.0f)", lastY,
+	       kAboutFooterY - 16.0);
+	const double boxW = kAboutBox.width () - 48.0;
+	CHECK (textWidth (kAboutTagline) <= boxW && allDrawable (kAboutTagline), "the About tagline fits");
+	CHECK (Lettering::width (kAboutFooter, kTextAboutNote) <= boxW && allDrawable (kAboutFooter), "the About footer fits");
+	const double wmW = Lettering::width ("VOCAL", kTextWordmark) + kWordmarkGap + Lettering::width ("PROCESSOR", kTextWordmark);
+	CHECK (wmW <= boxW && kAboutWordmarkY + kTextWordmark.height () / 2.0 < kAboutBox.top + 62.0,
+	       "the wordmark fits the box's header band");
+	CHECK (kAboutBox.left + kAboutBox.right == kEditorWidth && kAboutBox.top + kAboutBox.bottom == kEditorHeight,
+	       "the About box is centred");
+	std::printf ("   widest value %.0f of %.0f px; last row at %.0f, footer rule at %.0f\n", widest, kAboutValueW,
+	             lastY, kAboutFooterY - 16.0);
+
+	// NEGATIVE CONTROL: the same worst case in a box 200 px narrower must not fit.
+	bool overflow = false;
+	for (const auto& r : rows (info, kAboutValueW + 200.0))
+		for (const auto& l : r.lines)
+			overflow = overflow || textWidth (l) > kAboutValueW - 200.0;
+	CHECK (overflow, "negative control: the worst case overflows a box 200 px narrower");
+
+	// The Audio Unit wrapper names the app, not itself; not yet running.
+	Info au;
+	au.hostName = kAUWrapperHostName;
+	au.processName = "Logic Pro";
+	const auto ar = rows (au);
+	CHECK (ar[2].lines[0].find ("Audio Unit") == 0 && ar[3].lines[0] == "Logic Pro" && ar[4].lines[0] == "not running yet",
+	       "under the AU wrapper: format, host and audio rows");
+}
+
+//------------------------------------------------------------------------
 int main ()
 {
 	testParamTable ();
@@ -1703,6 +1923,9 @@ int main ()
 	testPresetCrossfade ();
 	testPresets ();
 	testLayout ();
+	testAboutBox ();
+	testSilenceAfterSignal ();
+	testCarrierAliasing ();
 	std::printf ("\n%d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

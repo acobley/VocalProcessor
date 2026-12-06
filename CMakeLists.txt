@@ -441,6 +441,25 @@ endif()
 target_compile_options(${PLUGIN_NAME} PRIVATE ${PORT_FINITE_MATH_FLAGS})
 target_include_directories(${PLUGIN_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/source")
 
+# The About box names the git commit it was built from. A custom target runs
+# cmake-git-version.cmake on every build (so a new commit shows up without
+# re-configuring); it rewrites the header only when it changes. It is also
+# run once here, so the header exists before the first build. (WornVinyl's.)
+find_package(Git QUIET)
+set(VOCALPROCESSOR_GENERATED_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(VOCALPROCESSOR_GIT_HEADER "${VOCALPROCESSOR_GENERATED_DIR}/VocalProcessorGitVersion.h")
+set(_vp_git_cmd "${CMAKE_COMMAND}" "-DSRC=${CMAKE_CURRENT_SOURCE_DIR}" "-DOUT=${VOCALPROCESSOR_GIT_HEADER}"
+    "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake-git-version.cmake")
+file(MAKE_DIRECTORY "${VOCALPROCESSOR_GENERATED_DIR}")
+execute_process(COMMAND ${_vp_git_cmd})
+add_custom_target(VocalProcessorGitVersion
+    COMMAND ${_vp_git_cmd}
+    BYPRODUCTS "${VOCALPROCESSOR_GIT_HEADER}"
+    COMMENT "VocalProcessor: stamping the git commit for the About box"
+    VERBATIM)
+add_dependencies(${PLUGIN_NAME} VocalProcessorGitVersion)
+target_include_directories(${PLUGIN_NAME} PRIVATE "${VOCALPROCESSOR_GENERATED_DIR}")
+
 target_link_libraries(${PLUGIN_NAME}
     PRIVATE
         sdk

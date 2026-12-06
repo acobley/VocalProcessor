@@ -55,6 +55,8 @@ private:
 	void applyParameterChanges (Steinberg::Vst::IParameterChanges* changes);
 	void applyPreset (int index);
 	void pushAllToDsp ();
+	/** To the controller, for the About box (VocalProcessorIDs.h). */
+	void sendAudioSettings ();
 
 	/** The speaker IR. setIrSource keeps the source (for the session) and
 	    builds its kernel at the current rate; publishIr hands the newest

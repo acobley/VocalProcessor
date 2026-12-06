@@ -416,6 +416,42 @@ inline Rect presetRect ()
 	return { kEditorWidth - kMargin - 360, 14, kEditorWidth - kMargin - 40, kHeaderHeight - 16 };
 }
 
+/** The wordmark, VOCAL PROCESSOR, as Backdrop draws it: the gap between
+    the words, and the clickable box round both that opens the About box. */
+constexpr double kWordmarkGap = 12.0;
+inline Rect wordmarkRect ()
+{
+	const double right = kWordmarkLeft + Lettering::width ("VOCAL", kTextWordmark) + kWordmarkGap
+	                     + Lettering::width ("PROCESSOR", kTextWordmark);
+	return { kWordmarkLeft - 10, 6, static_cast<int> (right) + 8, kHeaderHeight - 6 };
+}
+
+//------------------------------------------------------------------------
+// The About box - clicking the wordmark opens it over the whole panel; a
+// click anywhere, or Escape, closes it. See AboutInfo.h for what is in it.
+// WornVinyl's (SpaceDub's), centred on this wider panel.
+//------------------------------------------------------------------------
+constexpr Rect   kAboutBox       { (kEditorWidth - 620) / 2, (kEditorHeight - 400) / 2,
+                                   (kEditorWidth + 620) / 2, (kEditorHeight + 400) / 2 };   // 620 x 400
+constexpr double kAboutLabelX    = kAboutBox.left + 32;
+constexpr double kAboutValueX    = kAboutBox.left + 182;
+constexpr double kAboutValueW    = kAboutBox.right - 32 - kAboutValueX;
+constexpr double kAboutWordmarkY = kAboutBox.top + 32;    // the wordmark's centre, in the box's header band
+constexpr double kAboutTaglineY  = kAboutBox.top + 78;
+constexpr double kAboutFirstRowY = kAboutBox.top + 118;   // the first row's centre
+constexpr double kAboutRowGap    = 26;                    // row to row
+constexpr double kAboutLineGap   = 17;                    // a wrapped value's lines
+constexpr double kAboutFooterY   = kAboutBox.bottom - 24;
+constexpr int    kAboutPathLines = 3;                     // most lines a path may take
+constexpr Lettering::Style kTextAboutLabel { 6.1, Lettering::kBold };
+constexpr Lettering::Style kTextAboutValue { 6.7, Lettering::kRegular };
+constexpr Lettering::Style kTextAboutNote  { 5.4, Lettering::kRegular };
+static_assert (kAboutBox.left >= 0 && kAboutBox.right <= kEditorWidth && kAboutBox.bottom <= kEditorHeight,
+               "the About box is on the panel");
+
+constexpr const char* kAboutTagline = "VOICE THROUGH A DEVICE";
+constexpr const char* kAboutFooter  = "CLICK ANYWHERE OR PRESS ESC TO CLOSE";
+
 /** The response screen's axes. */
 constexpr double kResponseMinHz = 20.0;
 constexpr double kResponseMaxHz = 20000.0;

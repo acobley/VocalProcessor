@@ -77,12 +77,35 @@ tresult PLUGIN_API Processor::initialize (FUnknown* context)
 }
 
 //------------------------------------------------------------------------
+void Processor::sendAudioSettings ()
+{
+	// setActive is UI-thread in VST3 and comes after setupProcessing and
+	// setBusArrangements, so all of this is current.
+	if (! getPeer ())
+		return;
+	if (IPtr<IMessage> message = owned (allocateMessage ()))
+	{
+		message->setMessageID (kAudioSettingsMessage);
+		auto* attrs = message->getAttributes ();
+		SpeakerArrangement arrangement = SpeakerArr::kStereo;
+		getBusArrangement (kOutput, 0, arrangement);
+		attrs->setFloat (kSampleRateAttribute, processSetup.sampleRate);
+		attrs->setInt (kMaxBlockAttribute, processSetup.maxSamplesPerBlock);
+		attrs->setInt (kSampleBitsAttribute, processSetup.symbolicSampleSize == kSample64 ? 64 : 32);
+		attrs->setInt (kProcessModeAttribute, processSetup.processMode);
+		attrs->setInt (kChannelsAttribute, SpeakerArr::getChannelCount (arrangement));
+		sendMessage (message);
+	}
+}
+
+//------------------------------------------------------------------------
 tresult PLUGIN_API Processor::setActive (TBool state)
 {
 	if (state)
 	{
 		pushAllToDsp ();
 		mDsp.reset ();
+		sendAudioSettings ();
 	}
 	{
 		std::lock_guard<std::mutex> lock (mIrMutex);

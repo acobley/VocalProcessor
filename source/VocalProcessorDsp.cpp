@@ -15,6 +15,77 @@ namespace VocalProcessor {
 
 namespace {
 
+//------------------------------------------------------------------------
+// THE MODULATOR'S SQUARE CARRIER, band-limited (6 Dec 2026). Carrier Shape
+// blends a sine towards tanh (20 sin) / tanh (20), a square with soft
+// edges. Made by evaluating that curve per sample, its harmonics ran past
+// Nyquist and folded back: -22 dB of alias with a 3 kHz carrier. It is now
+// summed from its own odd sine harmonics instead, those that fit: below
+// 0.40 fs at full weight, faded out by 0.45 fs (a raised cosine, so a
+// sweeping carrier does not tick as a harmonic crosses). The coefficients
+// are the curve's exact Fourier series, taken once; they fall off
+// geometrically, so stopping where they drop under -110 dB re the
+// fundamental changes nothing audible even for a 0.1 Hz carrier.
+//------------------------------------------------------------------------
+struct CarrierSeries
+{
+	static constexpr int kMax = 400;   // odd harmonics 1, 3 .. 2 kMax - 1
+	double b[kMax];
+	int count = 0;
+
+	CarrierSeries ()
+	{
+		// b_n = (4 / pi) * integral over [0, pi/2] of f(t) sin (n t) dt,
+		// for an odd, half-wave-symmetric f. Simpson's rule, finely.
+		const int steps = 16384;
+		const double h = (kPi / 2.0) / steps, norm = std::tanh (20.0);
+		for (int k = 0; k < kMax; ++k)
+		{
+			const int n = 2 * k + 1;
+			double acc = 0.0;
+			for (int i = 0; i <= steps; ++i)
+			{
+				const double t = i * h;
+				const double w = (i == 0 || i == steps) ? 1.0 : (i % 2 ? 4.0 : 2.0);
+				acc += w * std::tanh (20.0 * std::sin (t)) / norm * std::sin (n * t);
+			}
+			b[k] = (4.0 / kPi) * acc * h / 3.0;
+		}
+		count = kMax;
+		while (count > 1 && std::fabs (b[count - 1]) < 3e-6 * std::fabs (b[0]))
+			--count;
+	}
+};
+
+const CarrierSeries& carrierSeries ()
+{
+	static const CarrierSeries s;
+	return s;
+}
+
+/** The band-limited square at phase `phase` (radians), for a carrier of
+    `freq` Hz at `fs`. */
+double squareCarrier (double phase, double freq, double fs)
+{
+	const CarrierSeries& c = carrierSeries ();
+	const double full = 0.40 * fs, gone = 0.45 * fs;
+	const double s1 = std::sin (phase), twoCos2 = 2.0 * std::cos (2.0 * phase);
+	double prev = -s1, cur = s1;   // sin (-t), sin (t)
+	double sum = 0.0;
+	for (int k = 0; k < c.count; ++k)
+	{
+		const double f = (2 * k + 1) * freq;
+		if (f >= gone)
+			break;
+		const double w = (f <= full) ? 1.0 : 0.5 + 0.5 * std::cos (kPi * (f - full) / (gone - full));
+		sum += w * c.b[k] * cur;
+		const double next = twoCos2 * cur - prev;   // sin ((n + 2) t)
+		prev = cur;
+		cur = next;
+	}
+	return sum;
+}
+
 // Butterworth section Qs for each slope; the LAST is the highest, and is
 // the one Corner Resonance lifts.
 const double kQs12[] = { 0.70710678 };
@@ -254,6 +325,7 @@ void Dsp::setSampleRate (double fs)
 	if (! (fs > 1000.0))
 		fs = 44100.0;
 	mFs = fs;
+	carrierSeries ();   // built here, off the audio thread, not on first use
 
 	// A 20 ms time constant at control rate: a full-scale jump in a gain
 	// moves at most ~0.6 % per sample.
@@ -1130,7 +1202,8 @@ void Dsp::process (const float* const* in, int inChannels,
 		const double sagAmt = sm (kDriveSag);
 		const bool tiltOn = sm (kDriveTilt) != 0.0;
 		const double depth = sm (kModDepth), amRing = sm (kAmRing), cshape = sm (kCarrierShape);
-		const double carrierInc = kTwoPi * sm (kCarrierFreq) / fs;
+		const double carrierFreq = sm (kCarrierFreq);
+		const double carrierInc = kTwoPi * carrierFreq / fs;
 		const double shiftInc = kTwoPi * sm (kFreqShift) / fs;
 		const double vocAmt = sm (kVocoderAmount);
 		const double rateInc = sm (kCodecRate) / fs;
@@ -1352,7 +1425,7 @@ void Dsp::process (const float* const* in, int inChannels,
 					if (mCarrierPhase >= kTwoPi)
 						mCarrierPhase -= kTwoPi;
 					const double sine = std::sin (mCarrierPhase);
-					const double square = std::tanh (20.0 * sine) / std::tanh (20.0);
+					const double square = (cshape > 0.0) ? squareCarrier (mCarrierPhase, carrierFreq, fs) : sine;
 					const double car = sine + cshape * (square - sine);
 					const double am = 1.0 - depth * 0.5 * (1.0 - car);
 					const double ring = (1.0 - depth) + depth * car;

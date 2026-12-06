@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "AboutInfo.h"
 #include "SpeakerIr.h"
 #include "VocalProcessorParams.h"
 
@@ -56,7 +57,18 @@ public:
 	void setIrError (const std::string& error) { mIrError = error; ++mIrRevision; }
 	const std::string& irError () const { return mIrError; }
 
+	/** For the About box: how the processor is being run, and what the
+	    host calls itself. The editor polls, so audioGeneration () counts
+	    the messages - a change means the box's rows are out of date. */
+	const About::AudioSettings& getAudioSettings () const { return mAudio; }
+	const std::string& getHostName () const { return mHostName; }
+	int audioGeneration () const { return mAudioGeneration; }
+
 private:
+	About::AudioSettings mAudio;
+	std::string mHostName;
+	int mAudioGeneration = 0;
+
 	void sendIr ();
 	void setParameterFromUi (Steinberg::Vst::ParamID id, double normalized);
 	IrSource mIrSource;

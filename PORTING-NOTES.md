@@ -123,7 +123,12 @@ Choices the design left open, and what was chosen:
   110 ns/sample more CPU. Because of the delay the block fades in and out
   over 5 ms instead of cutting (a cut steps ~2.7x the signal's own slope).
 - **Modulator**: AM gain is `1 - depth(1 - c)/2`, ring is
-  `(1 - depth) + depth c`, morphed by AM-Ring. The frequency shifter is a
+  `(1 - depth) + depth c`, morphed by AM-Ring. Carrier Shape blends the sine
+  towards `tanh(20 sin)/tanh(20)`, which since 6 Dec 2026 is summed from its
+  own odd harmonics (exact Fourier series, 69 terms to -110 dB). Harmonics are
+  at full weight below 0.40 fs and faded out by 0.45 fs. Evaluating the curve
+  per sample had aliased at -22 dB with a 3 kHz carrier; the result is now
+  below -170 dB (`testCarrierAliasing`). The frequency shifter is a
   Niemitalo 90-degree allpass pair.
 - **Codec**: order is vocoder, anti-alias filter, sample and hold,
   companding and quantising, reconstruction filter. Anti-alias moves both
@@ -430,6 +435,18 @@ cell, and every selector's position names inside the section.
 Verified 26 Nov 2026: `tools/au-view-check` opens the AU view (1396 x
 720) twice with no crash; Steinberg's `editorhost` opened the VST3's view
 at the same size and was still running after four seconds.
+
+### The About box (5 Dec 2026)
+
+Click VOCAL PROCESSOR in the header and an About box opens over the dimmed
+panel, as in WornVinyl (and SpaceDub before it). It shows the version, the git
+commit it was built from, VST3 or AU, the host, the sample rate, channels and
+block size, where it was loaded from, and the authors. A click anywhere or Escape
+closes it. `source/AboutInfo.h` (no VSTGUI) decides what it says and is tested by
+`testAboutBox`. `Panel::LogoButton` / `Panel::AboutBox` draw it. The processor
+sends its ProcessSetup from setActive (`kAudioSettingsMessage`). The commit is
+stamped on every build by `cmake-git-version.cmake` into
+`build/generated/VocalProcessorGitVersion.h`.
 
 ## 12. Windows (branch WindowsBuild, 3 Dec 2026)
 
