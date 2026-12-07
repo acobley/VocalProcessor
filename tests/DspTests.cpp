@@ -21,6 +21,7 @@
 
 #include "AboutInfo.h"
 #include "DenormalGuard.h"
+#include "PresetHandoff.h"
 #include "SpeakerIr.h"
 #include "SpeechVocoder.h"
 #include "VocalProcessorDsp.h"
@@ -1905,6 +1906,50 @@ static void testAboutBox ()
 }
 
 //------------------------------------------------------------------------
+// The panel's preset pick, by message (PresetHandoff.h). In Live the
+// kProgram edit never arrives, so the message alone must apply the
+// preset; in hosts that send both, the edit that follows must not apply
+// it a second time - but automation and later picks still must.
+//------------------------------------------------------------------------
+static void testPresetHandoff ()
+{
+	PresetHandoff h;
+	CHECK (h.take (48000) == -1, "nothing requested, nothing taken");
+
+	// Live: the message only.
+	h.request (3);
+	CHECK (h.take (48000) == 3, "the pick is taken");
+	CHECK (h.take (48000) == -1, "and only once");
+
+	// Cubase-style: the edit for the same preset follows - an echo, once.
+	h.advance (512);
+	CHECK (h.isEcho (3), "the matching kProgram edit is an echo");
+	CHECK (! h.isEcho (3), "a second edit is automation, not an echo");
+
+	// An edit for another preset is never an echo.
+	h.request (2);
+	CHECK (h.take (48000) == 2, "second pick");
+	CHECK (! h.isEcho (5), "a different preset applies");
+	CHECK (! h.isEcho (2), "and ends the window");
+
+	// Past the window, the same preset applies again.
+	h.request (4);
+	CHECK (h.take (1000) == 4, "third pick");
+	h.advance (600);
+	h.advance (600);
+	CHECK (! h.isEcho (4), "an edit after the window is applied");
+
+	// A pick that lands in the same block as its edit.
+	h.request (1);
+	CHECK (h.take (48000) == 1, "pick taken before the block's changes");
+	CHECK (h.isEcho (1), "its edit in the same block is dropped");
+
+	// Preset 0 is a pick like any other: -1 is the only "none".
+	h.request (0);
+	CHECK (h.take (48000) == 0, "preset 0 is a real pick, not 'none'");
+}
+
+//------------------------------------------------------------------------
 int main ()
 {
 	testParamTable ();
@@ -1921,6 +1966,7 @@ int main ()
 	testHowl ();
 	testSpeakerIr ();
 	testPresetCrossfade ();
+	testPresetHandoff ();
 	testPresets ();
 	testLayout ();
 	testAboutBox ();

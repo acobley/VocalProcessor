@@ -284,8 +284,14 @@ void Processor::applyParameterChanges (IParameterChanges* changes)
 			const ParamID id = queue->getParameterId ();
 			if (pass == 0)
 			{
+				// An echo of a preset the panel's message has just
+				// applied is dropped, or the crossfade runs twice.
 				if (id == kProgram)
-					applyPreset (presetIndexFromNormalized (value));
+				{
+					const int index = presetIndexFromNormalized (value);
+					if (! mPresetHandoff.isEcho (index))
+						applyPreset (index);
+				}
 				continue;
 			}
 
@@ -312,6 +318,12 @@ tresult PLUGIN_API Processor::process (ProcessData& data)
 	// return.
 	ScopedFlushDenormals noDenormals;
 
+	// A preset picked on the panel (the message route - PresetHandoff.h),
+	// before this block's changes so a knob moved with it lands on top.
+	const int picked = mPresetHandoff.take (static_cast<int> (mSampleRate));
+	if (picked >= 0)
+		applyPreset (picked);
+
 	applyParameterChanges (data.inputParameterChanges);
 
 	// A new speaker IR from the UI thread: take it by pointer.
@@ -327,6 +339,7 @@ tresult PLUGIN_API Processor::process (ProcessData& data)
 		return kResultOk;
 
 	const int32 frames = data.numSamples;
+	mPresetHandoff.advance (frames);
 	AudioBusBuffers& outBus = data.outputs[0];
 	const int32 outChannels = std::min<int32> (outBus.numChannels, 2);
 	const int32 inChannels =
@@ -450,6 +463,19 @@ tresult PLUGIN_API Processor::notify (IMessage* message)
 			reply->getAttributes ()->setInt (kProgramAttribute, mProgram.load ());
 			sendMessage (reply);
 		}
+		return kResultOk;
+	}
+	if (std::strcmp (message->getMessageID (), kPresetPickMessage) == 0)
+	{
+		int64 index = -1;
+		if (message->getAttributes ()->getInt (kProgramAttribute, index) != kResultOk
+		    || index < 0 || index >= factoryPresetCount ())
+			return kResultFalse;
+		std::lock_guard<std::mutex> lock (mIrMutex);   // guards mProcessing
+		if (mProcessing)
+			mPresetHandoff.request (static_cast<int> (index));   // process() takes it
+		else
+			applyPreset (static_cast<int> (index));   // no audio thread to race
 		return kResultOk;
 	}
 	if (std::strcmp (message->getMessageID (), kIrMessage) == 0)
