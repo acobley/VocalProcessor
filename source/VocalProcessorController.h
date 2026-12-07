@@ -44,6 +44,10 @@ public:
 	/** Ask the processor which preset it is playing; the answer arrives at
 	    notify(). Called on the editor's timer. */
 	void requestProgram ();
+
+	/** The panel picked this preset: tell the processor directly, as well
+	    as through the kProgram edit (PresetHandoff.h). */
+	void sendPresetPick (int index);
 	Steinberg::tresult PLUGIN_API notify (Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
 
 	/** A speaker IR the editor has read: to the processor, into the

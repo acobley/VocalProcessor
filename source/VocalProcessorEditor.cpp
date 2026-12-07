@@ -529,6 +529,10 @@ void Editor::valueChanged (CControl* control)
 	const ParamValue value = control->getValueNormalized ();
 	mController->setParamNormalized (tag, value);
 	mController->performEdit (tag, value);
+	// Live drops the kProgram edit on its way to the processor, so the
+	// preset goes there by message too - see PresetHandoff.h.
+	if (tag == kProgram)
+		mController->sendPresetPick (presetIndexFromNormalized (value));
 }
 
 void Editor::controlBeginEdit (CControl* control)

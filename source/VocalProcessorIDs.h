@@ -45,6 +45,14 @@ static const char* const kProgramMessage        = "VocalProcessorProgram";
 static const char* const kProgramAttribute      = "Index";
 
 //------------------------------------------------------------------------
+// A PRESET PICKED ON THE PANEL, controller -> processor (added 7 Dec 2026).
+// Sent alongside the kProgram edit, because Ableton Live never delivers
+// that edit to the processor - see PresetHandoff.h. Same attribute name
+// as kProgramMessage.
+//------------------------------------------------------------------------
+static const char* const kPresetPickMessage = "VocalProcessorPresetPick";
+
+//------------------------------------------------------------------------
 // THE SPEAKER IR, controller -> processor, once per load. The editor reads
 // the file; the controller sends the IR in its session form (serialiseIr,
 // SpeakerIr.h) as one binary attribute, and keeps a copy for the panel's

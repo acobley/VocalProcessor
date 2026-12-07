@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "PresetHandoff.h"
 #include "VocalProcessorDsp.h"
 #include "VocalProcessorParams.h"
 
@@ -82,6 +83,7 @@ private:
 	double mParams[kNumParams];   // normalised, what the host sees
 	bool mBypass = false;
 	std::atomic<int> mProgram { 0 };   // set on the audio thread, read in notify()
+	PresetHandoff mPresetHandoff;      // the panel's preset pick - see PresetHandoff.h
 	double mSampleRate = 44100.0;
 
 	// 64-bit hosts go through these; the line itself is 32-bit float in

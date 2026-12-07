@@ -189,6 +189,17 @@ void Controller::requestProgram ()
 	}
 }
 
+void Controller::sendPresetPick (int index)
+{
+	if (auto* message = allocateMessage ())
+	{
+		FReleaser releaser (message);
+		message->setMessageID (kPresetPickMessage);
+		message->getAttributes ()->setInt (kProgramAttribute, index);
+		sendMessage (message);
+	}
+}
+
 tresult PLUGIN_API Controller::notify (IMessage* message)
 {
 	if (message == nullptr)

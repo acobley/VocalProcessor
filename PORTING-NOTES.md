@@ -197,6 +197,8 @@ Choices the design left open, and what was chosen:
   `installer/release-notes-1.1.0.0.md`.
 - Version bumped to **1.1.1.0** (AU 0x00010101) for the About box and the
   band-limited Carrier Shape square; notes in `installer/release-notes-1.1.1.0.md`.
+- Version bumped to **1.1.2.0** (AU 0x00010102) for the VST3 preset fix in
+  Ableton Live (`PresetHandoff`); notes in `installer/release-notes-1.1.2.0.md`.
 - **Speaker**: cone resonance `1600 / size` Hz as a high pass whose Q rises
   with Box; box colour a peak at `5000 / size` Hz, up to +9 dB; top end a
   low pass at `9000 (10 / size)^0.4` Hz. Modes add two peaks at
